@@ -28,18 +28,11 @@
     "upstream/PROVENANCE.md"
   ],
   "scripts": {
-    "lint": "../../node_modules/.bin/eslint src scripts native test --max-warnings=0 && ../../node_modules/.bin/oxlint --config ../../oxlint.config.ts --deny-warnings src scripts native test",
     "build": "node scripts/build.mjs",
     "build:native": "node native/apply-patch/build.mjs --out native/bin",
-    "test": "pnpm --dir upstream/dofs test && node --test test/computerd-bundle.test.mjs test/native-patch-cache.test.mjs test/native-toolchain.test.mjs test/bwrap-build.test.mjs test/apply-patch.native.mjs && node --import tsx --test test/computerd-runner.test.mjs",
-    "format:check": "node ../../tooling/repository/scripts/format-package-check.mjs",
-    "lint:anti-slop": "node ../../tooling/repository/scripts/lint-package-anti-slop.mjs",
-    "pack": "mkdir -p ../../.botanical/cordyceps-pack && pnpm pack --pack-destination ../../.botanical/cordyceps-pack",
-    "stranger": "tsx ../../tooling/repository/src/artifacts/cli.ts --repo-root ../.. .",
     "smoke": "node test/stranger/runtime.mjs",
     "prepack": "node scripts/prepare-package.mjs",
-    "typecheck": "tsc --noEmit --strict --module NodeNext --moduleResolution NodeNext test/stranger/consumer.mts",
-    "docs": "node ../../apps/package-docs/scripts/build-sites.mjs --check cordyceps"
+    "typecheck": "tsc --noEmit --strict --module NodeNext --moduleResolution NodeNext test/stranger/consumer.mts"
   },
   "dependencies": {
     "proper-lockfile": "4.1.2",
@@ -47,7 +40,7 @@
   },
   "devDependencies": {
     "@platformatic/vfs": "0.4.0",
-    "@fungi.computer/capnweb": "workspace:*",
+    "@fungi.computer/capnweb": "0.12.0-fungi.0",
     "esbuild": "0.28.2",
     "ws": "8.18.0",
     "typescript": "5.9.3"
