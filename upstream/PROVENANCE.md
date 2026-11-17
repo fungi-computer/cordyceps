@@ -37,7 +37,21 @@
   that whole group. Upstream signalled only the shell, so a server started by
   `cd <cwd> && <command>` or `<command> &` outlived Stop and kept its port.
   `test/computerd-runner.test.mjs` proves the server dies on kill and on
-  timeout.
+  timeout. Also signal the command's whole session with
+  `pkill -<signal> -s <pid>` (the shell is a session leader, so its session id
+  is its pid): a process that calls setpgid, such as `timeout`, leaves the
+  shell's group but not its session, so group-only signals left it and any
+  server it started running after Stop. A SIGKILL follows a terminating signal
+  after the grace, whether or not the shell has exited by then. Where `pkill` is
+  not installed only the group is signalled, and one error line says so (the
+  Computer image installs procps). Finalise a command on its shell's `exit` plus
+  `close` of its output pipes, bounded to 250 ms, then destroy the pipes: Node
+  can deliver buffered output after `exit`, while a process the shell left
+  running (a server, a daemon, a leaked `timeout` child) holds the pipes
+  and kept writing into a closed record, whose append-after-exit error escaped
+  the stream handler and took computerd down, leaving the Computer unable to
+  confirm or start processes. Output that still arrives after the record closed
+  is dropped.
 - `dofs/src/schema/{index,core,sync}.ts`: keep the complete current v5 DDL for
   fresh workspaces and reject persisted versions other than fresh (0) or current
   (5); do not convert pre-launch layouts in place.

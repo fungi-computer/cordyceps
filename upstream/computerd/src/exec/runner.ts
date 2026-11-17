@@ -15,7 +15,7 @@
 // written there; the live stream never reads from it (except to
 // seed a replay window when a caller reattaches via get(id, {after})).
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
 import { type Database, stat } from "@cloudflare/dofs";
@@ -39,7 +39,6 @@ interface ExecRecord {
   live: boolean;
   subscriber?: LiveSubscriber;
   timeoutTimer?: NodeJS.Timeout;
-  killTimer?: NodeJS.Timeout;
   heartbeatTimer?: NodeJS.Timeout;
 }
 
@@ -65,6 +64,8 @@ const DEFAULTS = {
   // After SIGTERM, give the child this long to exit on its own
   // before sending SIGKILL.
   killGraceMs: 5_000,
+  // After the shell exits, how long to wait for its output pipes to end.
+  pipeDrainGraceMs: 250,
 } as const;
 
 export interface RunnerInit extends RunnerOptions {
@@ -89,6 +90,56 @@ function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+/** The signals that end a command, which a later SIGKILL backs up. */
+const terminating = new Set<NodeJS.Signals>([
+  "SIGTERM",
+  "SIGINT",
+  "SIGHUP",
+  "SIGQUIT",
+]);
+
+/**
+ * Whether pkill is missing on this host (a minimal image without procps); the
+ * group signal is then all a command's Stop has.
+ */
+let pkillMissing = false;
+
+/**
+ * Signal every process of the session a detached child leads. The shell is a
+ * session leader, so its session id is its pid. A process that calls setpgid
+ * (timeout(1)) leaves the shell's group but not its session, so the group
+ * signal alone leaves it, and any server it started, running. pkill takes
+ * the session with `-s` on procps and BSD alike; nothing here reads the
+ * process table. Asynchronous: computerd's event loop also serves its FUSE
+ * mount.
+ */
+function signalSession(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (child.pid === undefined || pkillMissing) return;
+  execFile(
+    "pkill",
+    [`-${signal.slice(3)}`, "-s", String(child.pid)],
+    { timeout: 5_000 },
+    (err) => {
+      // pkill exits 1 when no process of the session matched: nothing left.
+      if (err === null || ("code" in err && err.code === 1)) return;
+      if ("code" in err && err.code === "ENOENT") {
+        pkillMissing = true;
+        console.error(
+          "computerd: pkill is not installed; Stop signals only the command's process group",
+        );
+        return;
+      }
+      console.error(`computerd: pkill failed: ${err.message}`);
+    },
+  );
+}
+
+/** The command's process group, and any process of its session outside it. */
+function signalTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  signalGroup(child, signal);
+  signalSession(child, signal);
+}
+
 export class Runner {
   private readonly db: Database;
   private readonly opts: {
@@ -102,6 +153,8 @@ export class Runner {
     now: () => number;
   };
   private readonly records = new Map<string, ExecRecord>();
+  /** SIGKILL back-ups for stopped commands; they outlive the command's shell. */
+  private readonly backups = new Set<NodeJS.Timeout>();
   private sweepTimer: NodeJS.Timeout | undefined;
   private disposed = false;
 
@@ -192,6 +245,11 @@ export class Runner {
     this.records.set(id, record);
 
     const onData = (name: "stdout" | "stderr") => (chunk: Buffer) => {
+      // The record closes when the shell exits, but a process it left running
+      // (a server, a daemon) holds the pipes and keeps writing. The log is
+      // final by then: appending would throw out of this stream handler and
+      // take the whole of computerd down, so the late output is dropped.
+      if (!record.live) return;
       const value = new Uint8Array(chunk);
       const seq = log.append(name, value);
       record.lastOutputAt = this.opts.now();
@@ -236,10 +294,6 @@ export class Runner {
         clearTimeout(record.timeoutTimer);
         record.timeoutTimer = undefined;
       }
-      if (record.killTimer !== undefined) {
-        clearTimeout(record.killTimer);
-        record.killTimer = undefined;
-      }
       if (record.heartbeatTimer !== undefined) {
         clearTimeout(record.heartbeatTimer);
         record.heartbeatTimer = undefined;
@@ -267,7 +321,27 @@ export class Runner {
       record.subscriber = undefined;
       this.scheduleSweep();
     };
-    child.once("exit", finalise);
+    // "exit" can come before the last buffered stdout/stderr is delivered;
+    // "close" says every pipe has ended. A process the shell left running
+    // holds the pipes open, so wait only a moment for "close", then end the
+    // pipes ourselves so such a holder cannot write into a finished record.
+    child.once("exit", (code, signal) => {
+      let settled = false;
+      const settle = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(grace);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finalise(code, signal);
+      };
+      // A reader that applied backpressure must not strand output in a pipe.
+      child.stdout?.resume();
+      child.stderr?.resume();
+      const grace = setTimeout(settle, DEFAULTS.pipeDrainGraceMs);
+      grace.unref?.();
+      child.once("close", settle);
+    });
     child.once("error", (err) => {
       if (!record.live) return;
       const value = new TextEncoder().encode(`spawn failed: ${err.message}\n`);
@@ -280,11 +354,8 @@ export class Runner {
     if (timeoutMs > 0) {
       record.timeoutTimer = setTimeout(() => {
         if (!record.live) return;
-        signalGroup(child, "SIGTERM");
-        record.killTimer = setTimeout(() => {
-          if (!record.live) return;
-          signalGroup(child, "SIGKILL");
-        }, DEFAULTS.killGraceMs);
+        signalTree(child, "SIGTERM");
+        this.backUpWithKill(child);
       }, timeoutMs);
     }
 
@@ -321,7 +392,26 @@ export class Runner {
       throw new ExecError("ENOENT", `no exec record for id ${id}`);
     }
     if (!record.live) return;
-    signalGroup(record.child, signal);
+    signalTree(record.child, signal);
+    if (terminating.has(signal)) this.backUpWithKill(record.child);
+  }
+
+  /**
+   * After the grace, SIGKILL whatever still holds the command's group or
+   * session. The shell usually exits on SIGTERM and finishes the record while
+   * a server it started through timeout(1) keeps running, so this does not
+   * wait on the record. If nothing of the session is left by then, the signal
+   * finds no process; a pid reused for a new session leader inside the grace
+   * is the one case it could reach, and the kernel does not reuse a pid while
+   * any process still holds it as a group or session id.
+   */
+  private backUpWithKill(child: ChildProcess): void {
+    const timer = setTimeout(() => {
+      this.backups.delete(timer);
+      signalTree(child, "SIGKILL");
+    }, DEFAULTS.killGraceMs);
+    timer.unref?.();
+    this.backups.add(timer);
   }
 
   dispose(id: string): void {
@@ -339,6 +429,8 @@ export class Runner {
 
   disposeAll(): void {
     this.disposed = true;
+    for (const timer of this.backups) clearTimeout(timer);
+    this.backups.clear();
     for (const record of [...this.records.values()]) {
       this.disposeRecord(record);
     }
@@ -461,16 +553,12 @@ export class Runner {
       clearTimeout(record.timeoutTimer);
       record.timeoutTimer = undefined;
     }
-    if (record.killTimer !== undefined) {
-      clearTimeout(record.killTimer);
-      record.killTimer = undefined;
-    }
     if (record.heartbeatTimer !== undefined) {
       clearTimeout(record.heartbeatTimer);
       record.heartbeatTimer = undefined;
     }
     if (record.child.exitCode === null && record.child.signalCode === null) {
-      signalGroup(record.child, "SIGKILL");
+      signalTree(record.child, "SIGKILL");
     }
     record.subscriber?.close();
     record.subscriber = undefined;

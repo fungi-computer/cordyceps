@@ -1,5 +1,16 @@
 # @fungi.computer/cordyceps
 
+## 0.4.3
+
+### Patch Changes
+
+- Changes since 0.4.2:
+
+  - fix(cordyceps): finish a command on its pipes closing, not on shell exit
+  - fix(cordyceps): drop output written after a command's record closed
+  - fix(cordyceps): end a stopped command's whole session, then kill what
+    ignored it
+
 ## 0.4.2
 
 ### Patch Changes
