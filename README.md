@@ -1,5 +1,58 @@
 # Cordyceps (`@fungi.computer/cordyceps`)
 
+Cordyceps ships the background program and the patch tool that a Fungi Computer
+uses to keep its files in sync and apply edits.
+
+```mermaid
+flowchart LR
+  Cordyceps --> Daemon[computerd daemon]
+  Cordyceps --> Patch[fungi-apply-patch engine]
+  Daemon --> Local[Local, attached folder]
+  Daemon --> Container[Computer container]
+  Patch --> Tool[apply_patch tool]
+```
+
+## Quick start
+
+Build the bundle and run its existing shim-mode proof:
+
+```sh
+pnpm --filter @fungi.computer/cordyceps build
+pnpm --filter @fungi.computer/cordyceps test
+```
+
+The bundle test starts computerd with `PORT=0`, a temporary mount directory, and
+`FUSE_MOUNT=shim`, then checks `GET /health`. It stops the child and removes the
+fixture directory. See
+[`test/computerd-bundle.test.mjs`](test/computerd-bundle.test.mjs).
+
+Resolve the installed executable before starting it with the host configuration:
+
+```ts
+import { fileURLToPath } from "node:url";
+
+const cli = fileURLToPath(import.meta.resolve("@fungi.computer/cordyceps/cli"));
+console.log(cli);
+```
+
+## Common tasks
+
+### Build the bundle and run its proof
+
+The commands are in the Quick start.
+
+### Find the installed daemon
+
+Resolve `@fungi.computer/cordyceps/cli`, also in the Quick start.
+
+### Understand the patch engine
+
+See [Native patch engine](#native-patch-engine).
+
+## Reference
+
+### Overview
+
 `@fungi.computer/cordyceps` bundles Cloudflare's pinned `computerd` daemon with
 its vendored DOFS and computer-rpc sources, and ships the source and builder of
 the native `fungi-apply-patch` engine behind the `apply_patch` tool. Local runs
@@ -53,29 +106,6 @@ consumer gets an executable for its own platform:
 
 ```sh
 pnpm --filter @fungi.computer/cordyceps build:native
-```
-
-## Quick start
-
-Build the bundle and run its existing shim-mode proof:
-
-```sh
-pnpm --filter @fungi.computer/cordyceps build
-pnpm --filter @fungi.computer/cordyceps test
-```
-
-The bundle test starts computerd with `PORT=0`, a temporary mount directory, and
-`FUSE_MOUNT=shim`, then checks `GET /health`. It stops the child and removes the
-fixture directory. See
-[`test/computerd-bundle.test.mjs`](test/computerd-bundle.test.mjs).
-
-Resolve the installed executable before starting it with the host configuration:
-
-```ts
-import { fileURLToPath } from "node:url";
-
-const cli = fileURLToPath(import.meta.resolve("@fungi.computer/cordyceps/cli"));
-console.log(cli);
 ```
 
 ## Core concepts
