@@ -1,5 +1,13 @@
 # @fungi.computer/cordyceps
 
+## 0.5.0
+
+### Minor Changes
+
+- Changes since 0.4.3:
+
+  - feat(repository): count errors rebuilt without their cause
+
 ## 0.4.3
 
 ### Patch Changes

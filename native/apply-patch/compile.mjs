@@ -69,12 +69,14 @@ function run(command, args, options = {}) {
 await mkdir(scratch, { recursive: true });
 try {
   await access(archive);
-} catch {
+} catch (cause) {
   const response = await fetch(
     `https://github.com/openai/codex/archive/refs/tags/${codexPatchPin.version}.tar.gz`,
   );
   if (!response.ok)
-    throw new Error(`Codex source download failed: ${response.status}`);
+    throw new Error(`Codex source download failed: ${response.status}`, {
+      cause,
+    });
   await writeFile(archive, new Uint8Array(await response.arrayBuffer()));
 }
 if (
