@@ -61,3 +61,24 @@
   creation, physical reopen, mount modes, backend sync cursors and rejection of
   incompatible versions; allow the SQLite test storage to use a file-backed
   database.
+- `computerd/src/shim/shim.ts`: never read, write or delete through a link.
+  Upstream walked the shared folder with `stat`, so a link was synced as a
+  copy of what it points at (outside the folder too), and deleting a folder
+  that held `docs -> ../important` emptied `important` on disk. A disk link is
+  now a symlink entry (an absolute target inside the folder becomes
+  relative); a path with a link or file as a parent on either side is left
+  alone; files open with `O_NOFOLLOW`; a link the VFS makes reaches the disk
+  only when its target stays inside the folder; a VFS folder that holds
+  nothing the link's target lacks (a copy an older daemon made) gives way to
+  the disk link; nothing the shim never synced is removed to make room; a
+  folder the walk cannot read is not taken as deleted; and one failing entry
+  is logged and skipped, so the watch loop, the reconcile and a flush keep
+  going. `test/computerd-shim.test.mjs` runs the real shim against a real
+  folder with the dofs sync driver and server.
+- `dofs/src/sync/{paths,changes,apply}.ts`: a change whose path has a symlink
+  as a parent on the receiving side is never applied through it. A delete
+  there is skipped, and a write (the sender holds a real folder there)
+  replaces only the link; a sender never offers a path under one of its own
+  links as a live file. Upstream's `rm` and writes followed the link, so a
+  replayed delete of `docs/keep.txt` deleted `important/keep.txt`. The same
+  change is in `forks/cloudflare-computer/vendor/dofs`.

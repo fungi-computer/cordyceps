@@ -1,5 +1,14 @@
 # @fungi.computer/cordyceps
 
+## 0.5.1
+
+### Patch Changes
+
+- Changes since 0.5.0:
+
+  - fix(computer): delete, sync and save without losing linked or newer files
+  - fix(oyster): share package staging and preserve setup failures
+
 ## 0.5.0
 
 ### Minor Changes

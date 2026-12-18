@@ -1,6 +1,6 @@
 {
   "name": "@fungi.computer/cordyceps",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": "Levi <levi@technomancy.dev>",
   "private": false,
   "description": "Cloudflare computerd 0.2.1 and the native apply_patch engine source for Local and the Computer container",
@@ -31,7 +31,6 @@
     "build": "node scripts/build.mjs",
     "build:native": "node native/apply-patch/build.mjs --out native/bin",
     "smoke": "node test/stranger/runtime.mjs",
-    "prepack": "node scripts/prepare-package.mjs",
     "typecheck": "tsc --noEmit --strict --module NodeNext --moduleResolution NodeNext test/stranger/consumer.mts"
   },
   "dependencies": {
@@ -40,7 +39,7 @@
   },
   "devDependencies": {
     "@platformatic/vfs": "0.4.0",
-    "@fungi.computer/capnweb": "0.12.0-fungi.0",
+    "@fungi.computer/capnweb": "0.12.0-fungi.1",
     "esbuild": "0.28.2",
     "ws": "8.18.0",
     "typescript": "5.9.3"
