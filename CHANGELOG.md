@@ -1,5 +1,13 @@
 # @fungi.computer/cordyceps
 
+## 0.5.2
+
+### Patch Changes
+
+- Changes since 0.5.1:
+
+  - fix(repository): route process signals through validated owners
+
 ## 0.5.1
 
 ### Patch Changes

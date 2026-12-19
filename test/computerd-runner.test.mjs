@@ -1,4 +1,5 @@
 /* global setTimeout, TextDecoder, WritableStream */
+import { signalProcess } from "../../../tooling/proof-runner/process-group.mjs";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -29,7 +30,7 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function alive(pid) {
   try {
-    process.kill(pid, 0);
+    signalProcess(pid, 0);
     return true;
   } catch {
     return false;
@@ -68,7 +69,7 @@ for (const [commandForm, command] of [
       const runner = new Runner({ db: new Database(new SQLiteTestStorage()) });
       let pid;
       t.after(async () => {
-        if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+        if (pid !== undefined && alive(pid)) signalProcess(pid, "SIGKILL");
         runner.disposeAll();
         await rm(folder, { recursive: true, force: true });
       });
@@ -106,7 +107,7 @@ for (const [commandForm, command] of [
     const runner = new Runner({ db: new Database(new SQLiteTestStorage()) });
     let pid;
     t.after(async () => {
-      if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+      if (pid !== undefined && alive(pid)) signalProcess(pid, "SIGKILL");
       runner.disposeAll();
       await rm(folder, { recursive: true, force: true });
     });
@@ -148,7 +149,7 @@ test("a setpgid server that ignores SIGTERM is killed after the grace", async (t
   const runner = new Runner({ db: new Database(new SQLiteTestStorage()) });
   let pid;
   t.after(async () => {
-    if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+    if (pid !== undefined && alive(pid)) signalProcess(pid, "SIGKILL");
     runner.disposeAll();
     await rm(folder, { recursive: true, force: true });
   });
@@ -178,7 +179,7 @@ test("output a background process writes after the command exited is dropped, no
   let pid;
   t.after(async () => {
     process.off("uncaughtException", onUncaught);
-    if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+    if (pid !== undefined && alive(pid)) signalProcess(pid, "SIGKILL");
     runner.disposeAll();
     await rm(folder, { recursive: true, force: true });
   });
