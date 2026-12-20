@@ -1,5 +1,13 @@
 # @fungi.computer/cordyceps
 
+## 0.5.3
+
+### Patch Changes
+
+- Changes since 0.5.2:
+
+  - fix(tooling): pack each package once for every stranger proof
+
 ## 0.5.2
 
 ### Patch Changes
