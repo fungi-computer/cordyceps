@@ -20,6 +20,17 @@
 
 ## Local changes
 
+- `dofs/src/fs/{writeBuffer,writeFile}.ts`, `dofs/src/index.ts` and
+  `rpc/src/{interface,server,sync-driver}.ts`: commit dirty open-file buffers
+  before a sync snapshot, retain handles and dirty data on a failed commit,
+  propagate shim reconciliation failure, and require a flush confirmation for a
+  requested teardown checkpoint. Ordinary sync does not require that proof.
+  A held RPC checkpoint now gates VFS mutations through the shared read-only
+  guard and releases on capability disposal. Shim/disabled mounts refuse this
+  operation because their external writers bypass the VFS.
+  Owner Restart must not treat a partial save as safe to destroy. The host-side
+  vendored protocol carries the same contract.
+
 - `rpc/src/{client,server}.ts` and `rpc/package.json`: import capnweb as
   `@fungi.computer/capnweb`, the capnweb 0.12.0 fork with corrected tuple
   declarations, so computerd bundles the same capnweb as its Worker peers.

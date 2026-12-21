@@ -1,5 +1,17 @@
 # @fungi.computer/cordyceps
 
+## 0.5.4
+
+### Patch Changes
+
+- Changes since 0.5.3:
+
+  - fix(computer): preserve the checkpoint capability type
+  - fix(computer): bound restart saves and hold guest writes
+  - fix(computer): require flush proof only for teardown saves
+  - fix(computer): clear buffers after saving closed files
+  - fix(computer): save workspace before owner restart
+
 ## 0.5.3
 
 ### Patch Changes

@@ -545,6 +545,7 @@ async function main(): Promise<void> {
     dispose: runner.dispose.bind(runner),
   };
   const rpc = createWorkspaceServer(db, rpcRunner, {
+    canBlockWrites: backend.kind === "fuse" || backend.kind === "macfuse",
     // Push handler awaits the shim flush before returning, so any
     // exec()/read against the host fs after a push sees the new
     // files. Real FUSE doesn't need this — the kernel-FUSE driver

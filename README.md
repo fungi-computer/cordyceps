@@ -155,6 +155,13 @@ disk. When `UPSTREAM_URL` is configured, the vendored sync client connects the
 virtual filesystem to that upstream; persistence and recovery depend on that
 owner.
 
+Sync snapshots commit dirty open-file buffers before capturing their cursor,
+without closing the file handles. A failed commit or shim reconciliation refuses
+the snapshot and preserves the dirty bytes for another save. A requested
+teardown checkpoint requires the snapshot's flush confirmation. Ordinary
+synchronization does not require that proof; an older peer remains usable for
+ordinary work but cannot qualify a teardown save.
+
 ## Contribute and license
 
 Run `pnpm --filter @fungi.computer/cordyceps build` and
@@ -174,3 +181,9 @@ consumer, checks the exact shipped files, runs the public runtime fixture and
 compiles every JavaScript entrypoint with strict NodeNext and no library-check
 skip. This qualification does not publish npm releases or push a repository
 split.
+
+A Restart checkpoint can request a held write barrier. The real FUSE data layer
+rejects new mutations, including writes through open handles, until its RPC
+capability is released. The barrier is shared across RPC sessions and checks
+peer pushes again after their streams drain. A disk shim or disabled mount
+refuses the barrier because writes outside the VFS cannot be paused safely.

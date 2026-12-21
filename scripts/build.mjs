@@ -11,32 +11,18 @@
 import { rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath, URL } from "node:url";
-import { build } from "esbuild";
+import { bundleComputerd } from "./bundle.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const upstream = (path) => resolve(root, "upstream", path);
 
 await rm(resolve(root, "dist"), { recursive: true, force: true });
-const result = await build({
+const result = await bundleComputerd({
   entryPoints: [upstream("computerd/src/cli/computerd.ts")],
   outfile: resolve(root, "dist/computerd.cjs"),
-  bundle: true,
   metafile: true,
-  platform: "node",
-  format: "cjs",
-  target: "node22",
-  external: ["fuse-native"],
-  alias: {
-    "@cloudflare/dofs/testing": upstream("dofs/src/testing.ts"),
-    "@cloudflare/dofs": upstream("dofs/src/index.ts"),
-    "@cloudflare/computer-rpc/client": upstream("rpc/src/client.ts"),
-    "@cloudflare/computer-rpc/server": upstream("rpc/src/server.ts"),
-    "@cloudflare/computer-rpc/driver": upstream("rpc/src/sync-driver.ts"),
-    "@cloudflare/computer-rpc/debug": upstream("rpc/src/debug.ts"),
-    "@cloudflare/computer-rpc": upstream("rpc/src/index.ts"),
-  },
-  logLevel: "warning",
 });
+
 await writeFile(
   resolve(root, "dist/metafile.json"),
   JSON.stringify(result.metafile),

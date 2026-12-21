@@ -1,5 +1,10 @@
 /* global setTimeout */
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { once } from "node:events";
+import { ReadableStream } from "node:stream/web";
+import { newWebSocketRpcSession } from "@fungi.computer/capnweb";
+import { WebSocket, WebSocketServer } from "ws";
 import { existsSync } from "node:fs";
 import {
   lstat,
@@ -12,41 +17,55 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
-import { URL } from "node:url";
+import test, { after } from "node:test";
+import { fileURLToPath, URL } from "node:url";
+import { bundleComputerd } from "../scripts/bundle.mjs";
 
-// The vendored sources resolve their siblings the way scripts/build.mjs does.
-const upstream = (path) => new URL(`../upstream/${path}`, import.meta.url).href;
-const siblings = new Map([
-  ["@cloudflare/dofs/testing", "dofs/src/testing.ts"],
-  ["@cloudflare/dofs", "dofs/src/index.ts"],
-  ["@cloudflare/computer-rpc/client", "rpc/src/client.ts"],
-  ["@cloudflare/computer-rpc/server", "rpc/src/server.ts"],
-  ["@cloudflare/computer-rpc/driver", "rpc/src/sync-driver.ts"],
-  ["@cloudflare/computer-rpc", "rpc/src/index.ts"],
-]);
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    const sibling = siblings.get(specifier);
-    return sibling === undefined
-      ? nextResolve(specifier, context)
-      : { url: upstream(sibling), shortCircuit: true };
+// Match the shipped daemon's one CommonJS graph: loading computerd through
+// tsx and DOFS through ESM creates separate module-local write buffer caches.
+const packageRoot = fileURLToPath(new URL("..", import.meta.url));
+const buildRoot = join(packageRoot, ".botanical");
+await mkdir(buildRoot, { recursive: true });
+const fixtureDirectory = await mkdtemp(join(buildRoot, "snapshot-fixture-"));
+after(() => rm(fixtureDirectory, { recursive: true, force: true }));
+const fixturePath = join(fixtureDirectory, "snapshot.cjs");
+await bundleComputerd({
+  stdin: {
+    contents: `
+      export { mountShim } from "./upstream/computerd/src/shim/shim.ts";
+      export { makeFUSEOps } from "./upstream/computerd/src/fuse/driver.ts";
+      export { createNodeVirtualFileSystem } from "./upstream/computerd/src/fuse/vfs.ts";
+      export { createSyncServer, acceptWebSocketSession } from "@cloudflare/computer-rpc/server";
+      export { pullOnce, pushOnce } from "@cloudflare/computer-rpc/driver";
+      export { Database, initializeSchema, SQLiteWorkspaceProvider } from "@cloudflare/dofs";
+      export { SQLiteTestStorage } from "@cloudflare/dofs/testing";
+      export { rm as removeEntry } from "./upstream/dofs/src/fs/rm.ts";
+      export { listWriteBuffers } from "./upstream/dofs/src/fs/writeBuffer.ts";
+    `,
+    resolveDir: packageRoot,
+    sourcefile: "snapshot-fixture.ts",
+    loader: "ts",
   },
+  outfile: fixturePath,
 });
-const { mountShim } = await import("../upstream/computerd/src/shim/shim.ts");
-const { createNodeVirtualFileSystem } =
-  await import("../upstream/computerd/src/fuse/vfs.ts");
-const { createSyncServer } = await import("../upstream/rpc/src/server.ts");
-const { pullOnce, pushOnce } =
-  await import("../upstream/rpc/src/sync-driver.ts");
-const { Database, initializeSchema, SQLiteWorkspaceProvider } =
-  await import("../upstream/dofs/src/index.ts");
-const { rm: removeEntry } = await import("../upstream/dofs/src/fs/rm.ts");
-const { SQLiteTestStorage } = await import("../upstream/dofs/src/testing.ts");
-hooks.deregister();
+const {
+  mountShim,
+  makeFUSEOps,
+  createNodeVirtualFileSystem,
+  createSyncServer,
+  acceptWebSocketSession,
+  pullOnce,
+  pushOnce,
+  Database,
+  initializeSchema,
+  SQLiteWorkspaceProvider,
+  removeEntry,
+  SQLiteTestStorage,
+  listWriteBuffers,
+} = createRequire(import.meta.url)(fixturePath);
 
 const text = (path) => readFile(path, "utf8");
 const isLink = async (path) => (await lstat(path)).isSymbolicLink();
@@ -324,3 +343,312 @@ async function pushEverything(side) {
   await side.pull();
   await side.push();
 }
+
+// The same FUSE writer and sync server as the Computer image, without a mount
+// or a VM. The two sides have separate real SQLite stores.
+function fuseOperation(ops, method, ...args) {
+  return new Promise((resolve, reject) => {
+    ops[method](...args, (status, value) => {
+      if (status < 0)
+        reject(new Error(`${method} failed with errno ${status}`));
+      else resolve(value ?? status);
+    });
+  });
+}
+
+for (const existing of [false, true]) {
+  test(`a saved ${existing ? "existing" : "new"} file releases its buffer after a failed close`, async () => {
+    const { vfs, db } = await createNodeVirtualFileSystem();
+    vfs.mkdirSync("/workspace");
+    if (existing) vfs.writeFileSync("/workspace/draft", "old");
+    const ops = makeFUSEOps(vfs, "/workspace");
+    const handle = existing
+      ? await fuseOperation(ops, "open", "/draft", 2)
+      : await fuseOperation(ops, "create", "/draft", 0o644);
+    const bytes = Buffer.from("new");
+    await fuseOperation(ops, "write", "/draft", handle, bytes, bytes.length, 0);
+    db.run(
+      `CREATE TRIGGER refuse_save BEFORE ${existing ? "UPDATE" : "INSERT"} ON vfs_nodes BEGIN SELECT RAISE(FAIL, 'fixture storage is full'); END`,
+    );
+    await assert.rejects(
+      fuseOperation(ops, "release", "/draft", handle),
+      /release failed/,
+    );
+    assert.equal(listWriteBuffers(db).length, 1);
+    db.run("DROP TRIGGER refuse_save");
+    const saved = emptyComputer();
+    await pullOnce(saved.db, createSyncServer(db), undefined, {
+      flushOpenFiles: true,
+    });
+    assert.equal(saved.fs.readFileSync("/workspace/draft", "utf8"), "new");
+    assert.equal(listWriteBuffers(db).length, 0);
+  });
+
+  test(`save before Restart includes an open ${existing ? "existing" : "new"} file and leaves its handle writable`, async () => {
+    const { vfs, db } = await createNodeVirtualFileSystem();
+    vfs.mkdirSync("/workspace");
+    if (existing) vfs.writeFileSync("/workspace/draft", "old");
+    const ops = makeFUSEOps(vfs, "/workspace");
+    const handle = existing
+      ? await fuseOperation(ops, "open", "/draft", 2)
+      : await fuseOperation(ops, "create", "/draft", 0o644);
+    const first = Buffer.from("new");
+    assert.equal(
+      await fuseOperation(
+        ops,
+        "write",
+        "/draft",
+        handle,
+        first,
+        first.length,
+        0,
+      ),
+      first.length,
+    );
+    const saved = emptyComputer();
+    const rpc = createSyncServer(db);
+    await pullOnce(saved.db, rpc, undefined, { flushOpenFiles: true });
+    assert.equal(saved.fs.readFileSync("/workspace/draft", "utf8"), "new");
+    const next = Buffer.from("later");
+    assert.equal(
+      await fuseOperation(ops, "write", "/draft", handle, next, next.length, 0),
+      next.length,
+    );
+    await pullOnce(saved.db, rpc, undefined, { flushOpenFiles: true });
+    assert.equal(saved.fs.readFileSync("/workspace/draft", "utf8"), "later");
+    await fuseOperation(ops, "release", "/draft", handle);
+  });
+
+  test(`save before Restart retains an open ${existing ? "existing" : "new"} file after a storage failure`, async () => {
+    const { vfs, db } = await createNodeVirtualFileSystem();
+    vfs.mkdirSync("/workspace");
+    if (existing) vfs.writeFileSync("/workspace/draft", "old");
+    const ops = makeFUSEOps(vfs, "/workspace");
+    const handle = existing
+      ? await fuseOperation(ops, "open", "/draft", 2)
+      : await fuseOperation(ops, "create", "/draft", 0o644);
+    const bytes = Buffer.from("new");
+    await fuseOperation(ops, "write", "/draft", handle, bytes, bytes.length, 0);
+    db.run(
+      `CREATE TRIGGER refuse_save BEFORE ${existing ? "UPDATE" : "INSERT"} ON vfs_nodes BEGIN SELECT RAISE(FAIL, 'fixture storage is full'); END`,
+    );
+    const saved = emptyComputer();
+    const rpc = createSyncServer(db);
+    await assert.rejects(
+      pullOnce(saved.db, rpc, undefined, { flushOpenFiles: true }),
+      /fixture storage is full/,
+    );
+    db.run("DROP TRIGGER refuse_save");
+    await pullOnce(saved.db, rpc, undefined, { flushOpenFiles: true });
+    assert.equal(saved.fs.readFileSync("/workspace/draft", "utf8"), "new");
+    await fuseOperation(ops, "release", "/draft", handle);
+  });
+}
+
+test("save before Restart propagates shim reconciliation failure", async () => {
+  const saved = emptyComputer();
+  const guest = emptyComputer();
+  const rpc = createSyncServer(guest.db, {
+    beforeFetch() {
+      throw new Error("Workspace reconciliation timed out");
+    },
+  });
+  await assert.rejects(
+    pullOnce(saved.db, rpc, undefined, { flushOpenFiles: true }),
+    /Workspace reconciliation timed out/,
+  );
+});
+
+test("save before Restart refuses a peer that does not verify its open-file snapshot", async () => {
+  const saved = emptyComputer();
+  const guest = emptyComputer();
+  const rpc = createSyncServer(guest.db);
+  const peer = {
+    async fetchChanges(input) {
+      const snapshot = await rpc.fetchChanges(input);
+      delete snapshot.openFilesFlushed;
+      return snapshot;
+    },
+  };
+  await assert.rejects(
+    pullOnce(saved.db, peer, undefined, { flushOpenFiles: true }),
+    /could not confirm.*open files.*saved/,
+  );
+});
+
+test("ordinary sync stays available without a requested open-file flush confirmation", async () => {
+  const saved = emptyComputer();
+  const guest = emptyComputer();
+  guest.fs.writeFileSync("/ordinary.txt", "ordinary sync remains available");
+  const rpc = createSyncServer(guest.db);
+  const peer = {
+    async fetchChanges(input) {
+      const snapshot = await rpc.fetchChanges(input);
+      delete snapshot.openFilesFlushed;
+      return snapshot;
+    },
+    hasObjects: (hashes) => rpc.hasObjects(hashes),
+    fetchObjects: (hashes) => rpc.fetchObjects(hashes),
+  };
+  await pullOnce(saved.db, peer);
+  assert.equal(
+    saved.fs.readFileSync("/ordinary.txt", "utf8"),
+    "ordinary sync remains available",
+  );
+});
+
+for (const existing of [false, true]) {
+  test(`Restart holds writes to an open ${existing ? "existing" : "new"} file until its checkpoint lease closes`, async () => {
+    const { vfs, db } = await createNodeVirtualFileSystem();
+    vfs.mkdirSync("/workspace");
+    if (existing) vfs.writeFileSync("/workspace/draft", "old");
+    const ops = makeFUSEOps(vfs, "/workspace");
+    const handle = existing
+      ? await fuseOperation(ops, "open", "/draft", 2)
+      : await fuseOperation(ops, "create", "/draft", 0o644);
+    const savedBytes = Buffer.from("saved");
+    await fuseOperation(
+      ops,
+      "write",
+      "/draft",
+      handle,
+      savedBytes,
+      savedBytes.length,
+      0,
+    );
+    const rpc = createSyncServer(db);
+    const checkpoint = await rpc.fetchChanges({ holdWrites: true });
+    assert.ok(
+      checkpoint.writeBarrier,
+      "the guest must confirm its write barrier",
+    );
+    const barrier = checkpoint.writeBarrier;
+    try {
+      await checkpoint.stream.cancel();
+      const saved = emptyComputer();
+      await pullOnce(saved.db, rpc, undefined, { flushOpenFiles: true });
+      const lateBytes = Buffer.from("later");
+      await assert.rejects(
+        fuseOperation(
+          ops,
+          "write",
+          "/draft",
+          handle,
+          lateBytes,
+          lateBytes.length,
+          0,
+        ),
+        /write failed/,
+      );
+      assert.throws(
+        () => vfs.writeFileSync("/workspace/new", "late"),
+        /paused.*saving/,
+      );
+      assert.throws(() => vfs.unlinkSync("/workspace/draft"), /paused.*saving/);
+      assert.equal(saved.fs.readFileSync("/workspace/draft", "utf8"), "saved");
+    } finally {
+      barrier[Symbol.dispose]();
+    }
+    const resumed = Buffer.from("again");
+    await fuseOperation(
+      ops,
+      "write",
+      "/draft",
+      handle,
+      resumed,
+      resumed.length,
+      0,
+    );
+    await fuseOperation(ops, "release", "/draft", handle);
+    assert.equal(vfs.readFileSync("/workspace/draft", "utf8"), "again");
+  });
+}
+
+for (const end of ["dispose", "disconnect"]) {
+  test(`Restart's remote write barrier releases on ${end}`, async (t) => {
+    const { vfs, db } = await createNodeVirtualFileSystem();
+    vfs.mkdirSync("/workspace");
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    t.after(async () => {
+      for (const socket of server.clients) socket.terminate();
+      await new Promise((resolve) => server.close(resolve));
+    });
+    server.on("connection", (socket) =>
+      acceptWebSocketSession(socket, createSyncServer(db)),
+    );
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
+    t.after(() => socket.terminate());
+    await once(socket, "open");
+    const rpc = newWebSocketRpcSession(socket);
+    t.after(() => rpc[Symbol.dispose]());
+    const checkpoint = await rpc.fetchChanges({ holdWrites: true });
+    await checkpoint.stream.cancel();
+    assert.throws(
+      () => vfs.writeFileSync("/workspace/draft", "late"),
+      /paused.*saving/,
+    );
+    if (end === "dispose") checkpoint.writeBarrier[Symbol.dispose]();
+    else socket.close();
+    await until("the remote checkpoint released guest writes", () => {
+      try {
+        vfs.writeFileSync("/workspace/draft", "resumed");
+        return true;
+      } catch (cause) {
+        if (cause.code === "EROFS") return false;
+        throw cause;
+      }
+    });
+    assert.equal(vfs.readFileSync("/workspace/draft", "utf8"), "resumed");
+  });
+}
+
+test("a peer push already streaming cannot write through a Restart checkpoint", async () => {
+  const { vfs, db } = await createNodeVirtualFileSystem();
+  vfs.mkdirSync("/workspace");
+  const rpc = createSyncServer(db);
+  let finish;
+  const changes = new ReadableStream({
+    start(controller) {
+      finish = () => controller.close();
+    },
+  });
+  const pushing = rpc.push({ senderRev: 0, changes });
+  const checkpoint = await rpc.fetchChanges({ holdWrites: true });
+  try {
+    finish();
+    await assert.rejects(pushing, /paused.*saving/);
+  } finally {
+    checkpoint.writeBarrier[Symbol.dispose]();
+    await checkpoint.stream.cancel();
+  }
+});
+
+test("a disk shim refuses a write barrier it cannot enforce", async () => {
+  const { db } = await createNodeVirtualFileSystem();
+  await assert.rejects(
+    createSyncServer(db, { canBlockWrites: false }).fetchChanges({
+      holdWrites: true,
+    }),
+    /cannot pause file writes safely/,
+  );
+});
+
+test("one checkpoint cannot release another checkpoint's write hold", async () => {
+  const { vfs, db } = await createNodeVirtualFileSystem();
+  vfs.mkdirSync("/workspace");
+  const rpc = createSyncServer(db);
+  const first = await rpc.fetchChanges({ holdWrites: true });
+  const second = await rpc.fetchChanges({ holdWrites: true });
+  first.writeBarrier[Symbol.dispose]();
+  first.writeBarrier[Symbol.dispose]();
+  assert.throws(
+    () => vfs.writeFileSync("/workspace/draft", "late"),
+    /paused.*saving/,
+  );
+  second.writeBarrier[Symbol.dispose]();
+  vfs.writeFileSync("/workspace/draft", "kept");
+  assert.equal(vfs.readFileSync("/workspace/draft", "utf8"), "kept");
+  await first.stream.cancel();
+  await second.stream.cancel();
+});
