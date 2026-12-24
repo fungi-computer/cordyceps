@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { copyFile, cp, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import process from "node:process";
-import { execFileSync } from "node:child_process";
 import { bwrapPin, seccompPin } from "./pin.mjs";
 
 const [platform, output, upstream] = process.argv.slice(2);
@@ -35,15 +34,7 @@ await copyFile(
   resolve(output, "LICENSE.bubblewrap"),
 );
 const capLicense = "/usr/share/doc/libcap2/copyright";
-const capVersion = execFileSync(
-  "dpkg-query",
-  [
-    "--show",
-    "--showformat=${Version}",
-    platform === "linux-arm64" ? "libcap-dev:arm64" : "libcap-dev:amd64",
-  ],
-  { encoding: "utf8" },
-).trim();
+const capVersion = (await readFile("/libcap-version", "utf8")).trim();
 await copyFile(capLicense, resolve(output, "LICENSE.libcap"));
 await copyFile("/source.tar.xz", resolve(output, "SOURCE.bubblewrap.tar.xz"));
 await cp("/source", resolve(output, "bwrap-build-source"), { recursive: true });

@@ -1,5 +1,13 @@
 # @fungi.computer/cordyceps
 
+## 0.5.5
+
+### Patch Changes
+
+- Changes since 0.5.4:
+
+  - fix(cordyceps): build the arm64 sandbox without arm64 libc packages
+
 ## 0.5.4
 
 ### Patch Changes
