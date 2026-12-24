@@ -14,14 +14,21 @@
 //     On each event we read the VFS, write the host fs, and update
 //     the shadow to match what we just wrote.
 //
-//   - Disk -> VFS runs off a periodic reconcile tick. We walk the
+//   - Disk -> VFS runs when a peer fetches. We walk the
 //     host directory, diff it against the shadow, and push any new
 //     or changed entries into the VFS. Deletes are inferred from
 //     shadow keys that no longer exist on disk.
 //
 // Loop suppression falls out of the shadow: after writing in either
-// direction the shadow matches both sides, so the next tick on the
+// direction the shadow matches both sides, so the next walk on the
 // opposite side sees no diff and emits nothing.
+//
+// No timer (Botanical local change): upstream walked the whole folder four
+// times a second, a quarter of a core with 5,000 files, also while nobody was
+// connected. Nobody reads the VFS between two fetches, so a fetch walks. One
+// that only looks for edits skips the walk while the operating system
+// reports none (folder-watch.ts). A daemon that syncs by itself with an
+// upstream still needs the timer.
 //
 // Links (Botanical local change): a link on disk is a symlink entry in
 // the VFS, never the files it points at. Nothing reads, writes or
@@ -29,13 +36,28 @@
 // parent on either side is not a real folder is left alone, files open
 // with O_NOFOLLOW, and a link the VFS creates reaches the disk only
 // when its target stays inside the mount. One entry that fails is
-// logged and skipped, so the watch loop and the reconcile keep running.
+// skipped, so the watch loop and the reconcile keep running.
+//
+// Unsaved entries (Botanical local change): what a reconcile could not put
+// into the VFS is returned to the caller, which tells the person who owns the
+// files. A cause that is not the file's own is counted apart, as `failed`. File
+// names are theirs, so no log line here carries a path or an error message that
+// quotes one.
+//
+// Whole files only (Botanical local change): a full disk never leaves a cut-off
+// version for the next reconcile to take as an edit. A new file that does not
+// fit is removed again. A file that exists is written in place, so a program
+// that has it open keeps the same file, but only once the disk has shown room
+// for it. What the disk could not take is
+// remembered as `unwritten`, reported as `unplacedFiles` and tried again on the
+// next requested reconcile.
 
-import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants, type Dirent, lstatSync } from "node:fs";
 import {
   lstat as fsLstat,
   mkdir as fsMkdir,
+  open as fsOpen,
   readdir as fsReaddir,
   readFile as fsReadFile,
   readlink as fsReadlink,
@@ -44,9 +66,14 @@ import {
   symlink as fsSymlink,
   unlink as fsUnlink,
   writeFile as fsWriteFile,
+  type FileHandle,
 } from "node:fs/promises";
 import { join, posix } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { UNSAVED_PATHS_MAX, type LeftBehind } from "@cloudflare/computer-rpc";
+import { DEFAULT_IGNORE, isIgnored } from "@cloudflare/dofs";
 import type { NodeVirtualFileSystem } from "../fuse/vfs.js";
+import { type FolderId, FolderWatch, FULL_CHECK_MS } from "./folder-watch.js";
 
 export interface ShimMount {
   unmount(): Promise<void>;
@@ -68,23 +95,34 @@ export interface ShimMount {
    * Called by the SyncRPC `fetchChanges` handler right before it
    * computes the change set the puller will see, so a
    * `Workspace.pull()` issued after `shell.exec` returns observes
-   * files the exec'd process wrote without waiting on the next
-   * periodic poll tick.
+   * files the exec'd process wrote.
    *
-   * Runs the same disk→VFS reconcile the polling loop runs,
-   * serialised through the same internal mutex so a request-time
-   * call can't race with the tick. Idempotent on a clean tree.
+   * With `commandRanAt`, a `performance.now()`, the walk is skipped when the
+   * last one is newer than that and the operating system vouches that nothing in the folder changed
+   * since, for a minute at most. Leave it out for a last save.
+   *
+   * Serialised through the shim's mutex. Idempotent on a clean tree.
+   * Resolves to what the VFS could not take: files too large for one
+   * read (2 GiB), files and folders the daemon may not read, and
+   * entries in conflict with a VFS change. Listed apart, as `unplacedFiles`, is
+   * what the disk could not take from the VFS, after one more try: the VFS holds
+   * that version, and programs here do not see it. Sockets, pipes, devices and
+   * the paths sync ignores are not files to save and are not listed.
+   * Anything else that goes wrong, such as a VFS that is out of memory, is
+   * counted in `failed` too: everything that could be saved still is, but the
+   * caller must not take this for a complete save.
    */
-  reconcileNow(): Promise<void>;
+  reconcileNow(options?: { commandRanAt?: number }): Promise<LeftBehind>;
 }
 
 export interface MountShimOptions {
   vfs: NodeVirtualFileSystem;
   mountPoint: string;
-  // Disk poll cadence. Default 250ms — fast enough for an editor
-  // save to surface in the VFS before the next exec command, slow
-  // enough that the recursive readdir stays in the noise.
+  // Reconcile by itself this often. Only for a daemon whose own sync loop
+  // reads the VFS without a request (UPSTREAM_URL).
   pollIntervalMs?: number;
+  /** The most folders to watch; the system's own limit decides otherwise. */
+  watchedFoldersMax?: number;
 }
 
 interface ShadowEntry {
@@ -103,24 +141,31 @@ interface ShadowEntry {
 
 type Shadow = Map<string, ShadowEntry>;
 
+/**
+ * VFS entries the disk could not take, each with what the disk held before the
+ * write. That older version is not an edit: until the disk changes, the VFS
+ * entry stands.
+ */
+type Unwritten = Map<string, { vfs: Entry; disk: Entry | undefined }>;
+
 /** The shared folder: its path, and the same folder with its own links resolved. */
 interface Mount {
   path: string;
   real: string;
 }
 
-const DEFAULT_POLL_MS = 250;
 // Open a regular file without following a link in its last component.
-const WRITE_NO_FOLLOW =
+const CREATE_NEW =
   fsConstants.O_WRONLY |
   fsConstants.O_CREAT |
-  fsConstants.O_TRUNC |
+  fsConstants.O_EXCL |
   fsConstants.O_NOFOLLOW;
+const OVERWRITE = fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW;
 const READ_NO_FOLLOW = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
 
 export async function mountShim(options: MountShimOptions): Promise<ShimMount> {
   const { vfs, mountPoint } = options;
-  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_MS;
+  const { pollIntervalMs } = options;
 
   // VFS paths and host paths share the same absolute prefix:
   // `${mountPoint}/foo.txt` lives at `${mountPoint}/foo.txt` in the
@@ -147,15 +192,17 @@ export async function mountShim(options: MountShimOptions): Promise<ShimMount> {
   };
 
   const shadow: Shadow = new Map();
+  const unwritten: Unwritten = new Map();
+  const watch = new FolderWatch(mountPoint, options.watchedFoldersMax);
 
   // Initial materialisation: VFS is the source of truth at boot.
   // Walk it breadth-first and write everything to disk. If the mount
   // point already has content from a previous run we leave it alone —
-  // the disk-poll on the first reconcile tick will treat any extra
+  // the first reconcile below will treat any extra
   // files as disk-side additions and push them into the VFS. That
   // matches the "computerd is not the only writer" relaxation the shim
   // explicitly takes on.
-  await run(() => flushVfsToDisk(vfs, mount, shadow));
+  await run(() => flushVfsToDisk(vfs, mount, shadow, unwritten));
 
   // VFS -> disk via the platformatic/dofs watcher. watchAsync
   // returns an AsyncIterable; the iterator's return() method (called
@@ -185,39 +232,85 @@ export async function mountShim(options: MountShimOptions): Promise<ShimMount> {
           // A link that would replace a VFS folder is settled by the
           // next flush, once a pushed batch has landed whole.
           await run(() =>
-            syncVfsPathToDisk(vfs, mount, vfsPath, shadow, false),
+            settleOnDisk(vfs, mount, vfsPath, shadow, unwritten, false),
           );
         } catch (error) {
-          console.error(`[shim] failed to sync ${vfsPath} to disk:`, error);
+          console.error(`[shim] failed to write an entry to disk: ${errorCode(error)}`);
         }
       }
     } catch (error) {
       if (!stopped) {
-        console.error("[shim] VFS watcher loop failed:", error);
+        console.error(`[shim] VFS watcher loop failed: ${errorCode(error)}`);
       }
     }
   })();
 
-  // Disk -> VFS via periodic reconcile. Walks the mount point,
-  // diffs against the shadow, applies changes to the VFS.
-  // Shared by the periodic poll below and the on-demand
-  // reconcileNow() hook; both go through `run` so they serialise
-  // against the VFS watcher loop.
-  const reconcile = (): Promise<void> =>
-    run(() => reconcileDiskToVfs(vfs, mount, shadow));
-  const pollTimer = setInterval(() => {
-    if (stopped) return;
-    void reconcile().catch((error) => {
-      console.error("[shim] disk reconcile failed:", error);
+  // Disk -> VFS. Walks the mount point, diffs against the shadow, applies
+  // changes to the VFS. Goes through `run` so it serialises against the VFS
+  // watcher loop.
+  let unsavedTotal = 0;
+  /** The last full check, when it left nothing behind to try again. */
+  let whole: { at: number; left: LeftBehind } | undefined;
+  const reconcile = async (commandRanAt = Infinity): Promise<LeftBehind> => {
+    const left = await run(async () => {
+      if (
+        whole !== undefined &&
+        unwritten.size === 0 &&
+        whole.at > commandRanAt &&
+        performance.now() - whole.at < FULL_CHECK_MS &&
+        (await watch.unchanged())
+      )
+        return whole.left;
+      whole = undefined;
+      const at = performance.now();
+      await retryUnwritten(vfs, mount, shadow, unwritten);
+      const checked = await reconcileDiskToVfs(
+        vfs,
+        mount,
+        shadow,
+        unwritten,
+        watch,
+      );
+      if (checked.unsavedFiles.total + checked.unplacedFiles.total === 0)
+        whole = { at, left: checked };
+      return checked;
     });
-  }, pollIntervalMs);
-  pollTimer.unref?.();
+    // Repeated every few seconds; say it once per change.
+    const { total } = left.unsavedFiles;
+    if (total !== unsavedTotal)
+      console.error(`[shim] ${total} entries could not be saved`);
+    unsavedTotal = total;
+    return left;
+  };
+  let checking = false;
+  const reconcileUnasked = (): void => {
+    // A walk may take longer than the timer's step. Walks that queue up would
+    // keep a fetch waiting behind all of them.
+    if (stopped || checking) return;
+    checking = true;
+    void reconcile(0)
+      .catch((error) => {
+        console.error(`[shim] disk reconcile failed: ${errorCode(error)}`);
+      })
+      .finally(() => {
+        checking = false;
+      });
+  };
+  // Read what the folder already holds now, not while the first peer waits.
+  reconcileUnasked();
+  void run(() => proveReports(mountPoint));
+  const pollTimer =
+    pollIntervalMs === undefined
+      ? undefined
+      : setInterval(reconcileUnasked, pollIntervalMs);
+  pollTimer?.unref();
 
   return {
     async unmount(): Promise<void> {
       if (stopped) return;
       stopped = true;
       clearInterval(pollTimer);
+      watch.close();
       // Best-effort: tell the AsyncIterable we're done so its
       // backing interval clears. The watcher iterator may be parked
       // inside `for await`; calling return() resolves that pending
@@ -236,11 +329,11 @@ export async function mountShim(options: MountShimOptions): Promise<ShimMount> {
       // Both steps go through `run` so they serialise with the rest
       // of the chain — a concurrent watcher event can't sneak in a
       // write between our walk and the resolve of `flush()`.
-      await run(() => flushVfsToDisk(vfs, mount, shadow));
+      await run(() => flushVfsToDisk(vfs, mount, shadow, unwritten));
     },
-    async reconcileNow(): Promise<void> {
-      if (stopped) return;
-      await reconcile();
+    async reconcileNow({ commandRanAt } = {}): Promise<LeftBehind> {
+      if (stopped) return { unsavedFiles: listed([]), unplacedFiles: listed([]) };
+      return await reconcile(commandRanAt);
     },
   };
 }
@@ -248,7 +341,7 @@ export async function mountShim(options: MountShimOptions): Promise<ShimMount> {
 // --- what each side holds -------------------------------------------------
 
 type Entry =
-  | { kind: "dir"; mtimeMs: number }
+  | { kind: "dir"; mtimeMs: number; id?: FolderId }
   | { kind: "file"; size: number; mtimeMs: number }
   | { kind: "link"; target: string; mtimeMs: number };
 
@@ -297,10 +390,15 @@ function vfsParents(
   return "folders";
 }
 
-async function diskEntry(hostPath: string): Promise<Entry | undefined> {
+async function diskEntry(
+  hostPath: string,
+  onOwnDisk = false,
+): Promise<Entry | undefined> {
   let stat;
   try {
-    stat = await fsLstat(hostPath);
+    // A turn through Node's thread pool costs five times the look itself. Only a
+    // drive that may not answer is worth it.
+    stat = onOwnDisk ? lstatSync(hostPath) : await fsLstat(hostPath);
   } catch (error) {
     if (isGone(error)) return undefined;
     throw error;
@@ -312,10 +410,25 @@ async function diskEntry(hostPath: string): Promise<Entry | undefined> {
       mtimeMs: stat.mtimeMs,
     };
   }
-  if (stat.isDirectory()) return { kind: "dir", mtimeMs: stat.mtimeMs };
+  if (stat.isDirectory())
+    return {
+      kind: "dir",
+      mtimeMs: stat.mtimeMs,
+      id: { dev: stat.dev, ino: stat.ino },
+    };
   if (stat.isFile())
     return { kind: "file", size: stat.size, mtimeMs: stat.mtimeMs };
   return undefined;
+}
+
+/** Nothing changed the disk entry between these two looks at it. */
+function sameEntry(a: Entry | undefined, b: Entry | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  // A folder's time also changes when something inside it does.
+  if (a.kind === "dir") return b.kind === "dir";
+  if (a.mtimeMs !== b.mtimeMs) return false;
+  if (a.kind === "file") return b.kind === "file" && a.size === b.size;
+  return b.kind === "link" && a.target === b.target;
 }
 
 /** Every parent of `hostPath` below the mount is a real folder or missing. */
@@ -345,6 +458,7 @@ async function flushVfsToDisk(
   vfs: NodeVirtualFileSystem,
   mount: Mount,
   shadow: Shadow,
+  unwritten: Unwritten,
 ): Promise<void> {
   let failure: unknown;
   // What a pushed batch deleted is no longer in the VFS to walk, so the
@@ -353,9 +467,9 @@ async function flushVfsToDisk(
   for (const vfsPath of synced) {
     if (!shadow.has(vfsPath) || vfsEntry(vfs, mount.path, vfsPath) !== undefined) continue;
     try {
-      await syncVfsPathToDisk(vfs, mount, vfsPath, shadow, true);
+      await settleOnDisk(vfs, mount, vfsPath, shadow, unwritten, true);
     } catch (error) {
-      console.error(`[shim] failed to sync ${vfsPath} to disk:`, error);
+      console.error(`[shim] failed to write an entry to disk: ${errorCode(error)}`);
       failure ??= error;
     }
   }
@@ -371,9 +485,9 @@ async function flushVfsToDisk(
     for (const name of entries) {
       const vfsPath = `${current}/${name}`;
       try {
-        await syncVfsPathToDisk(vfs, mount, vfsPath, shadow, true);
+        await settleOnDisk(vfs, mount, vfsPath, shadow, unwritten, true);
       } catch (error) {
-        console.error(`[shim] failed to sync ${vfsPath} to disk:`, error);
+        console.error(`[shim] failed to write an entry to disk: ${errorCode(error)}`);
         failure ??= error;
       }
       if (vfsEntryAt(vfs, vfsPath)?.kind === "dir") queue.push(vfsPath);
@@ -382,25 +496,87 @@ async function flushVfsToDisk(
   if (failure !== undefined) throw failure;
 }
 
-async function syncVfsPathToDisk(
+/** Bring one VFS entry to disk, and remember it when the disk cannot take it. */
+async function settleOnDisk(
   vfs: NodeVirtualFileSystem,
   mount: Mount,
   vfsPath: string,
   shadow: Shadow,
+  unwritten: Unwritten,
+  settleLinks: boolean,
+): Promise<void> {
+  const hostPath = toHostPath(mount.path, vfsPath);
+  // A path through a link on disk is the link's target, not this entry.
+  if (!(await diskParentsAreFolders(mount.path, hostPath))) return;
+  const disk = await diskEntry(hostPath);
+  const entry = vfsEntry(vfs, mount.path, vfsPath);
+  const waiting = unwritten.get(vfsPath);
+  // A program wrote or deleted it here since this same entry failed: that is the
+  // newer edit, and the next reconcile takes it.
+  if (
+    waiting !== undefined &&
+    sameEntry(entry, waiting.vfs) &&
+    !sameEntry(disk, waiting.disk) &&
+    (disk !== undefined || shadow.has(vfsPath))
+  )
+    return;
+  try {
+    await syncVfsPathToDisk(
+      vfs,
+      mount,
+      vfsPath,
+      entry,
+      disk,
+      shadow,
+      settleLinks,
+    );
+    unwritten.delete(vfsPath);
+  } catch (error) {
+    // Looked at before the write: a program's edit during it counts as one.
+    if (entry !== undefined)
+      unwritten.set(vfsPath, {
+        vfs: entry,
+        disk: error instanceof PartWayError ? error.left : disk,
+      });
+    throw error;
+  }
+}
+
+/** Try again what the disk could not take. */
+async function retryUnwritten(
+  vfs: NodeVirtualFileSystem,
+  mount: Mount,
+  shadow: Shadow,
+  unwritten: Unwritten,
+): Promise<void> {
+  for (const vfsPath of [...unwritten.keys()]) {
+    try {
+      await settleOnDisk(vfs, mount, vfsPath, shadow, unwritten, true);
+    } catch (error) {
+      console.error(`[shim] failed to write an entry to disk: ${errorCode(error)}`);
+    }
+  }
+}
+
+async function syncVfsPathToDisk(
+  vfs: NodeVirtualFileSystem,
+  mount: Mount,
+  vfsPath: string,
+  entry: Entry | undefined,
+  disk: Entry | undefined,
+  shadow: Shadow,
   settleLinks: boolean,
 ): Promise<void> {
   const mountPoint = mount.path;
-  const entry = vfsEntry(vfs, mountPoint, vfsPath);
   const hostPath = toHostPath(mountPoint, vfsPath);
-  // A path through a link on disk is the link's target, not this entry.
-  if (!(await diskParentsAreFolders(mountPoint, hostPath))) return;
-  const disk = await diskEntry(hostPath);
   const prev = shadow.get(vfsPath);
 
   if (entry === undefined) {
     // VFS says it's gone. Remove it from disk: a link is unlinked, never
     // followed. The whole subtree goes when the VFS dropped a folder in
-    // one rev.
+    // one rev. What was not synced since is not what the VFS dropped: a
+    // program made it, maybe right after it deleted the old one itself.
+    if (prev === undefined) return;
     if (disk !== undefined)
       await fsRm(hostPath, { recursive: true, force: true });
     deleteSubtreeFromShadow(shadow, vfsPath);
@@ -418,7 +594,7 @@ async function syncVfsPathToDisk(
     }
     if (!linkStaysInside(mountPoint, vfsPath, entry.target)) {
       console.warn(
-        `[shim] not creating ${hostPath}: its link target leaves the folder`,
+        "[shim] not creating a link: its target leaves the folder",
       );
       return;
     }
@@ -463,13 +639,11 @@ async function syncVfsPathToDisk(
     // the write to avoid bumping mtime and confusing the next
     // disk-poll tick.
     const current = await readNoFollow(hostPath);
-    if (current === undefined || !buffersEqual(current, bytes)) {
-      await fsWriteFile(hostPath, bytes, { flag: WRITE_NO_FOLLOW });
-    }
+    if (current === undefined || !buffersEqual(current, bytes))
+      await overwriteFile(hostPath, bytes, disk, current);
   } else {
-    await makeRoom(hostPath, disk, prev);
     await fsMkdir(posix.dirname(hostPath), { recursive: true });
-    await fsWriteFile(hostPath, bytes, { flag: WRITE_NO_FOLLOW });
+    await placeNewFile(hostPath, bytes, () => makeRoom(hostPath, disk, prev));
   }
   const after = await fsLstat(hostPath);
   shadow.set(vfsPath, {
@@ -478,6 +652,191 @@ async function syncVfsPathToDisk(
     mtimeMs: after.mtimeMs,
     contentHash: digest,
   });
+}
+
+/** The file changed between the look at it and the write: a program's edit. */
+class ChangedMeanwhileError extends Error {}
+
+/** A write failed after it had begun; `left` is what the disk holds since. */
+class PartWayError extends Error {
+  constructor(
+    readonly left: Entry | undefined,
+    cause: unknown,
+  ) {
+    super("The write failed part way", { cause });
+  }
+}
+
+/** The disk, or this user's share of it, is full, or the file may not grow. */
+const noRoom = new Set<unknown>(["ENOSPC", "EDQUOT", "EFBIG"]);
+
+/**
+ * Write `bytes` over the file at `hostPath`, which held `old` when `disk` was
+ * read. It stays the same file: programs that have it open, its other links,
+ * owner, mode and attributes keep. The disk must show room first, so a full one
+ * is found before the file is touched. When the write itself still fails, the
+ * old bytes go back.
+ */
+async function overwriteFile(
+  hostPath: string,
+  bytes: Buffer,
+  disk: Entry & { kind: "file" },
+  old: Buffer | undefined,
+): Promise<void> {
+  const file = await fsOpen(hostPath, OVERWRITE);
+  let opened: FileId | undefined;
+  try {
+    const stat = await file.stat();
+    opened = stat;
+    const { size, blocks } = stat;
+    // Room the file already has is reused; holes in it are not room.
+    await proveRoom(
+      posix.dirname(hostPath),
+      bytes.byteLength - Math.min(size, blocks * 512),
+    );
+    const now = await file.stat();
+    if (now.size !== disk.size || now.mtimeMs !== disk.mtimeMs)
+      throw new ChangedMeanwhileError();
+    try {
+      // The new end first: a failure there leaves every old byte in place.
+      await writeAt(file, bytes.subarray(size), size);
+      await writeAt(file, bytes.subarray(0, size), 0);
+      await file.truncate(bytes.byteLength);
+    } catch (error) {
+      try {
+        await file.truncate(size);
+        if (old !== undefined) await writeAt(file, old.subarray(0, size), 0);
+      } catch (failure) {
+        // Parts of both versions stay on disk. They are no edit either.
+        console.error(`[shim] failed to put a file back: ${errorCode(failure)}`);
+      }
+      const left = await file.stat();
+      throw new PartWayError(
+        { kind: "file", size: left.size, mtimeMs: left.mtimeMs },
+        error,
+      );
+    }
+  } catch (error) {
+    await file.close().catch(() => undefined);
+    throw error;
+  }
+  try {
+    await file.close();
+  } catch (error) {
+    // A quota or a network disk may say only here that it is full.
+    const own = await isStill(hostPath, opened).catch(() => false);
+    throw new PartWayError(own ? await diskEntry(hostPath) : undefined, error);
+  }
+}
+
+async function writeAt(
+  file: FileHandle,
+  bytes: Buffer,
+  position: number,
+): Promise<void> {
+  for (let done = 0; done < bytes.byteLength; ) {
+    const { bytesWritten } = await file.write(
+      bytes,
+      done,
+      bytes.byteLength - done,
+      position + done,
+    );
+    done += bytesWritten;
+  }
+}
+
+/** Throw when the disk has no room for `size` more bytes in this folder. */
+async function proveRoom(folder: string, size: number): Promise<void> {
+  if (size <= 0) return;
+  const partial = partialPath(folder);
+  try {
+    await fsWriteFile(partial, Buffer.alloc(size), {
+      flag: CREATE_NEW,
+      mode: 0o600,
+    });
+  } catch (error) {
+    // A folder that takes no new files says nothing about room.
+    if (noRoom.has(codeOf(error))) throw error;
+  } finally {
+    await fsRm(partial, { force: true });
+  }
+}
+
+/**
+ * Put a new file at `hostPath` whole or not at all, once `makeWay` cleared what
+ * stands there. It never writes over a file that a program made there meanwhile.
+ */
+async function placeNewFile(
+  hostPath: string,
+  bytes: Buffer,
+  makeWay: () => Promise<void>,
+): Promise<void> {
+  await makeWay();
+  let own: FileId | undefined;
+  try {
+    const file = await fsOpen(hostPath, CREATE_NEW, 0o666);
+    try {
+      own = await file.stat();
+      await file.writeFile(bytes);
+    } finally {
+      // A quota or a network disk may say only here that it is full.
+      await file.close();
+    }
+  } catch (error) {
+    // Whatever else stands there now was not there when the way was clear.
+    throw new PartWayError(own && (await removeOwn(hostPath, own)), error);
+  }
+}
+
+type FileId = { dev: number; ino: number };
+
+/** Whether a program has not put its own, newer file there meanwhile. */
+async function isStill(hostPath: string, own: FileId): Promise<boolean> {
+  const there = await fsLstat(hostPath);
+  return there.dev === own.dev && there.ino === own.ino;
+}
+
+/** Remove the file this daemon made, and return it when that does not work. */
+async function removeOwn(
+  hostPath: string,
+  own: FileId,
+): Promise<Entry | undefined> {
+  try {
+    if (!(await isStill(hostPath, own))) return undefined;
+    await fsUnlink(hostPath);
+    return undefined;
+  } catch (error) {
+    if (isGone(error)) return undefined;
+    console.error(`[shim] failed to remove a cut-off file: ${errorCode(error)}`);
+    return diskEntry(hostPath);
+  }
+}
+
+/** A file the daemon has not finished; the walk knows this name. */
+const partialPath = (folder: string): string =>
+  join(folder, `.computerd-${randomUUID()}.partial`);
+const PARTIAL_NAME = /^\.computerd-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.partial$/;
+/** Longer than any write takes; a younger one may be another daemon's. */
+const PARTIAL_ABANDONED_MS = 10 * 60_000;
+
+/** Give the folder's watch something to report, so that it can be believed. */
+async function proveReports(folder: string): Promise<void> {
+  try {
+    await proveRoom(folder, 1);
+  } catch {
+    // Without a report the checks stay whole, as slow as they are.
+  }
+}
+
+/** Remove a partial file whose daemon died while it wrote. */
+async function dropAbandonedPartial(hostPath: string): Promise<void> {
+  try {
+    const { mtimeMs } = await fsLstat(hostPath);
+    if (Date.now() - mtimeMs > PARTIAL_ABANDONED_MS) await fsUnlink(hostPath);
+  } catch (error) {
+    if (!isGone(error))
+      console.error(`[shim] failed to remove a partial file: ${errorCode(error)}`);
+  }
 }
 
 /**
@@ -571,25 +930,55 @@ async function reconcileDiskToVfs(
   vfs: NodeVirtualFileSystem,
   mount: Mount,
   shadow: Shadow,
-): Promise<void> {
+  unwritten: Unwritten,
+  watch: FolderWatch,
+): Promise<LeftBehind> {
   const mountPoint = mount.path;
+  let foundChange = false;
   const seen = new Set<string>();
+  const unsaved: string[] = [];
+  // Those of them the file itself is not to blame for.
+  const failed: string[] = [];
   // Folders the walk could not read: what the shadow has under them is
   // not known to be gone.
   const unread: string[] = [];
+  await watch.begin();
   await walkDisk(
     mountPoint,
     mountPoint,
-    unread,
+    await fsLstat(mountPoint).catch(() => undefined),
+    watch,
+    (vfsPath, error) => {
+      unread.push(vfsPath);
+      if (!unreadable.has(codeOf(error))) failed.push(`${vfsPath}/`);
+    },
     async (hostPath, vfsPath, disk) => {
       seen.add(vfsPath);
-      try {
-        await reconcileEntry(vfs, mount, shadow, hostPath, vfsPath, disk);
-      } catch (error) {
-        console.error(`[shim] failed to sync ${vfsPath} into VFS:`, error);
+      const waiting = unwritten.get(vfsPath);
+      if (waiting !== undefined) {
+        const same = sameEntry(disk, waiting.disk);
+        // The version the VFS file should have replaced, not an edit. An entry
+        // of another kind may hold what the VFS has never seen: look at it.
+        const replaced = disk.kind === "file" && waiting.vfs.kind === "file";
+        if (same && replaced) return;
+        if (!same) unwritten.delete(vfsPath);
       }
+      const path = disk.kind === "dir" ? `${vfsPath}/` : vfsPath;
+      const synced = shadow.get(vfsPath);
+      try {
+        if (!(await reconcileEntry(vfs, mount, shadow, hostPath, vfsPath, disk)))
+          unsaved.push(path);
+      } catch (error) {
+        // Counted and reported; one entry never stops the others.
+        unsaved.push(path);
+        if (!(error instanceof UnreadableFileError)) failed.push(path);
+      }
+      if (shadow.get(vfsPath) !== synced) foundChange = true;
     },
   );
+  // Without the folder itself there is no snapshot to describe.
+  if (unread.includes(mountPoint))
+    throw new Error("The shared folder could not be read");
 
   // Deletions: anything in the shadow that the walk didn't see is
   // gone from disk. Drop it from the VFS too, when the VFS still holds
@@ -599,10 +988,15 @@ async function reconcileDiskToVfs(
     (p) => !seen.has(p) && !unread.some((folder) => isWithin(folder, p)),
   );
   removed.sort((a, b) => depth(b) - depth(a));
+  watch.end((path) => seen.has(path), foundChange || removed.length > 0);
   for (const vfsPath of removed) {
     const synced = shadow.get(vfsPath);
     shadow.delete(vfsPath);
     if (synced === undefined) continue;
+    // It was already gone when the disk could not take the VFS entry.
+    const waiting = unwritten.get(vfsPath);
+    if (waiting !== undefined && waiting.disk === undefined) continue;
+    unwritten.delete(vfsPath);
     const entry = vfsEntry(vfs, mountPoint, vfsPath);
     if (entry?.kind !== synced.kind) continue;
     try {
@@ -611,14 +1005,41 @@ async function reconcileDiskToVfs(
       } else {
         vfs.unlinkSync(vfsPath);
       }
-    } catch {
-      // ignore — most often a race with a concurrent VFS write
-      // that already removed the entry, or a non-empty dir that
-      // will get cleaned up on the next pass.
+    } catch (error) {
+      // A folder that still holds something only the VFS has stays.
+      if (isGone(error) || codeOf(error) === "ENOTEMPTY") continue;
+      // The VFS still holds what is gone from disk: try again next time.
+      shadow.set(vfsPath, synced);
+      const path = entry.kind === "dir" ? `${vfsPath}/` : vfsPath;
+      unsaved.push(path);
+      failed.push(path);
     }
   }
+  const unplaced: string[] = [];
+  for (const vfsPath of unwritten.keys()) {
+    const entry = vfsEntry(vfs, mountPoint, vfsPath);
+    if (entry === undefined) unwritten.delete(vfsPath);
+    else unplaced.push(entry.kind === "dir" ? `${vfsPath}/` : vfsPath);
+  }
+  const missing = listed([...unsaved, ...unread.map((folder) => `${folder}/`)]);
+  const notStored = listed(failed).total;
+  return {
+    unsavedFiles:
+      notStored === 0 ? missing : { ...missing, failed: notStored },
+    unplacedFiles: listed(unplaced),
+  };
 }
 
+/** The files among `paths` somebody expects to keep: the first by name, and how many. */
+function listed(paths: string[]): { paths: string[]; total: number } {
+  const expected = paths.filter((path) => !isIgnored(path, DEFAULT_IGNORE)).sort();
+  return {
+    paths: expected.slice(0, UNSAVED_PATHS_MAX),
+    total: expected.length,
+  };
+}
+
+/** Bring one disk entry into the VFS, and say whether the VFS now holds it. */
 async function reconcileEntry(
   vfs: NodeVirtualFileSystem,
   mount: Mount,
@@ -626,33 +1047,34 @@ async function reconcileEntry(
   hostPath: string,
   vfsPath: string,
   disk: Entry,
-): Promise<void> {
+): Promise<boolean> {
   const prev = shadow.get(vfsPath);
   if (disk.kind === "dir") {
-    if (prev?.kind === "dir") return;
-    if (!vfsMakeRoom(vfs, mount.path, vfsPath, "dir", prev)) return;
+    if (prev?.kind === "dir") return true;
+    if (!vfsMakeRoom(vfs, mount.path, vfsPath, "dir", prev)) return false;
     try {
       vfs.mkdirSync(vfsPath, { recursive: true });
-    } catch {
-      // ignore — typically EEXIST after a concurrent create
+    } catch (error) {
+      // Already there after a concurrent create; otherwise it was not made.
+      if (vfsEntryAt(vfs, vfsPath)?.kind !== "dir") throw error;
     }
     shadow.set(vfsPath, dirShadow(disk.mtimeMs));
-    return;
+    return true;
   }
   if (disk.kind === "link") {
     const target = diskTarget(mount, vfsPath, disk.target);
-    if (prev?.kind === "link" && prev.target === target) return;
+    if (prev?.kind === "link" && prev.target === target) return true;
     const current = vfsEntry(vfs, mount.path, vfsPath);
     if (current?.kind === "link" && current.target === target) {
       shadow.set(vfsPath, linkShadow(current));
-      return;
+      return true;
     }
-    if (!vfsMakeRoom(vfs, mount.path, vfsPath, "link", prev)) return;
+    if (!vfsMakeRoom(vfs, mount.path, vfsPath, "link", prev)) return false;
     vfs.symlinkSync(target, vfsPath);
     deleteSubtreeFromShadow(shadow, vfsPath);
     const made = vfsEntryAt(vfs, vfsPath);
     if (made?.kind === "link") shadow.set(vfsPath, linkShadow(made));
-    return;
+    return true;
   }
   // File. Skip if the shadow says we already have this exact
   // (size, mtime) — that's our "did anything change?" check.
@@ -661,11 +1083,19 @@ async function reconcileEntry(
     prev.size === disk.size &&
     prev.mtimeMs === disk.mtimeMs
   ) {
-    return;
+    return true;
   }
-  const bytes = await readNoFollow(hostPath);
-  if (bytes === undefined) return;
-  if (!vfsMakeRoom(vfs, mount.path, vfsPath, "file", prev)) return;
+  let bytes: Buffer;
+  try {
+    // Node reads at most 2 GiB in one call and refuses a larger file.
+    bytes = await fsReadFile(hostPath, { flag: READ_NO_FOLLOW });
+  } catch (error) {
+    // Deleted since the walk listed it: there is nothing left to save.
+    if (isGone(error)) return true;
+    if (unreadable.has(codeOf(error))) throw new UnreadableFileError();
+    throw error;
+  }
+  if (!vfsMakeRoom(vfs, mount.path, vfsPath, "file", prev)) return false;
   // Content-equal short-circuit: if the VFS already holds the same
   // bytes (e.g. an editor save that wrote identical content)
   // refresh the shadow without re-writing the VFS, which would
@@ -682,6 +1112,7 @@ async function reconcileEntry(
     mtimeMs: disk.mtimeMs,
     contentHash: hash(bytes),
   });
+  return true;
 }
 
 /**
@@ -715,23 +1146,35 @@ function vfsMakeRoom(
 async function walkDisk(
   root: string,
   current: string,
-  unread: string[],
+  id: FolderId | undefined,
+  watch: FolderWatch,
+  skip: (vfsPath: string, error: unknown) => void,
   visit: (hostPath: string, vfsPath: string, entry: Entry) => Promise<void>,
 ): Promise<void> {
-  let entries: string[];
+  let entries: Dirent[];
+  if (id !== undefined) await watch.folder(current, id);
+  const onOwnDisk = id !== undefined && (await watch.isLocal(current, id.dev));
   try {
-    entries = await fsReaddir(current);
+    entries = await fsReaddir(current, { withFileTypes: true });
   } catch (error) {
-    if (!isGone(error)) unread.push(toVfsPath(root, current));
+    if (!isGone(error)) skip(toVfsPath(root, current), error);
     return;
   }
-  for (const name of entries) {
+  for (const [index, found] of entries.entries()) {
+    // Let commands and requests go on during a large folder.
+    if (index % 1_000 === 999) await nextTurn();
+    const { name } = found;
     const hostPath = join(current, name);
+    if (PARTIAL_NAME.test(name)) {
+      await dropAbandonedPartial(hostPath);
+      continue;
+    }
     let entry: Entry | undefined;
     try {
-      entry = await diskEntry(hostPath);
-    } catch {
-      unread.push(toVfsPath(root, hostPath));
+      // A folder may be the mount point of a drive that no longer answers.
+      entry = await diskEntry(hostPath, onOwnDisk && !found.isDirectory());
+    } catch (error) {
+      skip(toVfsPath(root, hostPath), error);
       continue;
     }
     // Sockets, pipes and devices are not synced.
@@ -740,7 +1183,7 @@ async function walkDisk(
     await visit(hostPath, vfsPath, entry);
     // Only a real folder is walked into; a link is one entry.
     if (entry.kind === "dir") {
-      await walkDisk(root, hostPath, unread, visit);
+      await walkDisk(root, hostPath, entry.id, watch, skip, visit);
     }
   }
 }
@@ -843,8 +1286,31 @@ function parentsBelow(mountPoint: string, path: string): string[] {
 }
 
 function isGone(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code;
+  const code = codeOf(error);
   return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** The file itself is why it cannot be read; every other cause is the daemon's. */
+class UnreadableFileError extends Error {}
+
+/** Too large for one read, no permission, a bad disk block, or now a link. */
+const unreadable = new Set<unknown>([
+  "ERR_FS_FILE_TOO_LARGE",
+  "EACCES",
+  "EPERM",
+  "EIO",
+  "ELOOP",
+]);
+
+const codeOf = (error: unknown): unknown =>
+  (error as { code?: unknown } | null)?.code;
+
+/** What went wrong, without the path a Node file error quotes. */
+function errorCode(error: unknown): string {
+  if (error instanceof PartWayError) return errorCode(error.cause);
+  const code = codeOf(error);
+  if (typeof code === "string") return code;
+  return error instanceof Error ? error.name : "unknown";
 }
 
 function dirShadow(mtimeMs: number): ShadowEntry {

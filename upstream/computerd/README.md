@@ -35,12 +35,12 @@ All other paths and methods return `404`/`405` with a `text/plain` body.
 
 Current filesystem support:
 
-- `@platformatic/vfs` in-memory filesystem provided by `@cloudflare/dofs`'s node provider.
+- `@platformatic/vfs` filesystem provided by `@cloudflare/dofs`'s node provider.
 - FUSE operation adapter covering the full `fuse-native` operation surface.
 - Unsupported FUSE operations return `ENOSYS` to the kernel; the binding logs a one-shot warning per operation.
 - capnweb RPC over `/api` and `/ws` exposes the workspace database and an `exec` runner to clients.
 - Optional host/DO synchronization: when `UPSTREAM_URL` is set, `computerd` opens a `SyncClient` from `@cloudflare/computer-rpc/client` against that URL and runs the sync loop in the background.
-- No on-disk persistence yet — the in-memory VFS is rebuilt on each start, with sync pulling state back from the upstream when configured.
+- No persistence — the VFS lives in an unnamed temporary file (`TMPDIR`, else `/var/tmp`) and is rebuilt on each start, with sync pulling state back from the upstream when configured.
 
 ## FUSE write model
 
@@ -121,14 +121,14 @@ How it works:
 
 - On boot, `computerd` walks the VFS subtree under `MOUNT_POINT` and writes every file out to the host at the same path.
 - `vfs.watchAsync(MOUNT_POINT, { recursive: true })` drives VFS → disk: each VFS revision turns into a host-fs `writeFile`/`mkdir`/`rm`.
-- A periodic poll (~250 ms) walks `MOUNT_POINT`, diffs it against a content-hash shadow, and pushes any new or changed entries into the VFS.
-- The shadow doubles as a loop suppressor: after a write in either direction the shadow matches both sides, so the next tick on the opposite side sees no diff.
+- A fetch walks `MOUNT_POINT`, diffs it against a content-hash shadow, and brings any new or changed entries into the VFS. While no command runs, the walk is skipped as long as the operating system reports no change in the folder, for a minute at most. A folder whose changes it does not report (a network drive, too many folders) is walked on every fetch. Only with `UPSTREAM_URL` does the daemon do this by itself, every 250 ms.
+- The shadow doubles as a loop suppressor: after a write in either direction the shadow matches both sides, so the next look at the opposite side sees no diff.
 
 `exec` runs with `cwd=MOUNT_POINT` exactly as it does under real FUSE, so a child process that writes into the mount point ends up writing through the shim into the VFS — and onward to the DO when `UPSTREAM_URL` is set.
 
 Caveats. The shim is dev-only:
 
-- Conflicting writes across the seam are resolved on the next reconcile tick; the shim does not guarantee process-level coherence.
+- Conflicting writes across the seam are resolved on the next fetch; the shim does not guarantee process-level coherence.
 - Symlinks, xattrs, chmod/chown, and watch fan-out are not modelled. Real FUSE keeps them; the shim treats files and directories only.
 - Large files cost a full read on every change. Don't park multi-GB blobs in the shim path.
 - Migration: `DISABLE_FUSE`, `FUSE_SHIM`, and `WSD_FUSE_BACKEND` have been removed in favour of `FUSE_MOUNT`. `computerd` exits non-zero at startup if any of the old vars are set.

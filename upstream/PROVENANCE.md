@@ -93,3 +93,65 @@
   links as a live file. Upstream's `rm` and writes followed the link, so a
   replayed delete of `docs/keep.txt` deleted `important/keep.txt`. The same
   change is in `forks/cloudflare-computer/vendor/dofs`.
+
+- The sync driver accepts a local AbortSignal for push and pull. Cancellation
+  releases RPC/stream waits without moving a late cursor; buffered pull batches
+  use the existing synchronous apply owner after a cancellation check. No
+  AbortSignal crosses the RPC representation.
+- `computerd/src/shim/shim.ts` and `rpc/src/{interface,server,sync-driver}.ts`:
+  a reconcile returns what it could not put into the VFS, `fetchChanges` carries
+  it as `unsavedFiles` (the first 20 paths and the count of all), and `pullOnce`
+  returns it. `failed` counts the entries the VFS itself refused, so the host can
+  treat the save as failed; a folder the VFS cannot create and a deletion it
+  cannot make count too, and are tried again. Upstream logged such an entry with its path and reported a
+  complete pull. The shim's log lines no longer carry paths. The same `rpc`
+  change is in `forks/cloudflare-computer/vendor/rpc`, where `WorkspaceOptions`
+  gains `onPulled`.
+- `computerd/src/shim/shim.ts` and `rpc/src/{interface,server,sync-driver}.ts`: a
+  full disk never leaves a cut-off file. Upstream wrote straight over the old
+  file, the next reconcile stored the cut-off version as the owner's edit, and the
+  push only logged it. A new file that does not fit is now removed again, and one
+  that a program made there meanwhile is kept. A file that exists is written
+  in place, so it stays the same file for programs that have it open and keeps
+  its owner, mode, attributes and links; a file beside it, `.computerd-<uuid>.partial`, first proves that the
+  disk has room, the new end is written before the old bytes, and a failure puts
+  the old bytes back. That name is never synced; one a dead daemon left is
+  removed after ten minutes. What the disk could not take is `unplacedFiles`,
+  apart from `unsavedFiles` because the VFS holds it, and is tried again on each
+  requested reconcile. A program's edit after a failed write, or while the room
+  is proved, is the newer one and is saved. As in upstream, what a program writes
+  during the write in place itself can be lost, an append for example, and a
+  daemon that dies in it leaves parts of both versions on disk. The same `rpc`
+  change is in `forks/cloudflare-computer/vendor/rpc`.
+- `computerd/src/shim/shim.ts`: a deletion the VFS reports removes a disk entry
+  only when it was synced. Upstream's watch loop heard of a deletion late, so a
+  file that a program deleted and made again at once was removed from the disk.
+- `computerd/src/shim/{shim,folder-watch}.ts`, `computerd/src/exec/runner.ts`,
+  `computerd/src/cli/computerd.ts` and `rpc/src/server.ts`: the shim has no timer.
+  Upstream walked the whole folder four times a second, 15 seconds of CPU a minute
+  with 5,000 files on an attached machine that was not even connected. On a busy
+  machine a walk took longer than the timer's step, the walks queued up, and a save
+  waited behind all of them. A fetch
+  walks the folder instead, unless no command ran since the last walk, that walk is
+  under a minute old and the operating system reports no change since. It watches
+  each folder on Linux (a quarter of the user's inotify watches at most) and the
+  root on macOS, and is not believed on other volumes, after an error, before its
+  first report, or once a walk found a change it had not named. `beforeFetch`
+  learns whether the fetch is a last save, which always walks. A push looks at the
+  folder the same way before it is applied (`beforeApply`): the timer used to take
+  in a new file within 250 ms, and a pushed folder of the same name was refused by
+  the disk when it had not. The walk asks for
+  each file of a disk of this machine with `lstatSync`: through the thread pool
+  that took five times the CPU. The same `rpc`
+  change is in `forks/cloudflare-computer/vendor/rpc`.
+- `dofs/src/fs/resolve.ts`: `CROSS JOIN` in `resolveViaCte`. SQLite's planner read
+  every child of a folder to find one name, so a lookup took 4 ms in a folder of
+  10,000 files. The same change is in `forks/cloudflare-computer/vendor/dofs`.
+- `computerd/src/fuse/{store,vfs}.ts`, `computerd/src/cli/computerd.ts`,
+  `dofs/src/{index,testing}.ts`: the store of files is an unnamed temporary file
+  instead of memory. A project of 3 GB took 3.6 GB of memory, and the kernel ended
+  the daemon on a Computer of 4 GB before anything was saved. Commands and their
+  output stay in a store of their own in memory, so that one which makes room still
+  runs when the disk is full. `gc`, which upstream never calls, clears old versions
+  every ten minutes. A transaction that SQLite ended itself is not rolled back
+  again: that error replaced "database or disk is full".

@@ -64,7 +64,9 @@ export class SQLiteTestStorage implements DurableObjectStorageLike {
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      // A full disk made SQLite end the transaction itself. Ending it again would
+      // report that in place of the cause.
+      if (this.db.isTransaction !== false) this.db.exec("ROLLBACK");
       throw error;
     }
   }

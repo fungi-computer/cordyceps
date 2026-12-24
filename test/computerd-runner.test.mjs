@@ -1,8 +1,9 @@
 /* global setTimeout, TextDecoder, WritableStream */
+import { performance } from "node:perf_hooks";
 import { signalProcess } from "../../../tooling/proof-runner/process-group.mjs";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +23,8 @@ const hooks = registerHooks({
   },
 });
 const { Runner } = await import("../upstream/computerd/src/exec/runner.ts");
-const { Database } = await import("../upstream/dofs/src/index.ts");
+const { Database, initializeSchema, SQLiteWorkspaceProvider } =
+  await import("../upstream/dofs/src/index.ts");
 const { SQLiteTestStorage } = await import("../upstream/dofs/src/testing.ts");
 hooks.deregister();
 
@@ -213,4 +215,57 @@ test("output a command wrote just before it exited arrives in full", async (t) =
     assert.equal(code, 0);
     assert.equal(bytes, 200_000, `run ${run} lost output written before exit`);
   }
+});
+
+test("the runner says when a command last ran", async (t) => {
+  const runner = new Runner({ db: new Database(new SQLiteTestStorage()) });
+  t.after(() => {
+    runner.disposeAll();
+  });
+  assert.equal(runner.lastRanAt(), 0);
+  const running = runner.exec("exec sleep 60");
+  const during = performance.now();
+  assert.ok(runner.lastRanAt() >= during, "it runs now");
+  // The host drops a command as soon as it has its result.
+  runner.dispose(running.id);
+  const dropped = performance.now();
+  const last = runner.lastRanAt();
+  assert.ok(last >= during && last <= dropped);
+  const { events } = runner.exec("true");
+  await events.pipeTo(new WritableStream());
+  const ended = runner.lastRanAt();
+  assert.ok(ended >= dropped && ended <= performance.now());
+  assert.equal(runner.lastRanAt(), ended, "it no longer runs");
+});
+
+test("commands run in a folder of the files, which have a store of their own", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "computerd-runner-"));
+  const files = new Database(new SQLiteTestStorage());
+  initializeSchema(files, () => Date.now());
+  const inside = join(root, "inside");
+  await mkdir(inside);
+  new SQLiteWorkspaceProvider(files).mkdirSync(inside, { recursive: true });
+  const runner = new Runner({
+    db: new Database(new SQLiteTestStorage()),
+    files,
+    cwd: root,
+  });
+  t.after(async () => {
+    runner.disposeAll();
+    await rm(root, { recursive: true, force: true });
+  });
+  const run = async (cwd) => {
+    let output = "";
+    let code;
+    for await (const event of runner.exec("pwd", { cwd }).events) {
+      if (event.name === "exit") code = event.code;
+      else output += new TextDecoder().decode(event.value);
+    }
+    return [output, code];
+  };
+  assert.deepEqual(await run(undefined), [`${root}\n`, 0]);
+  assert.deepEqual(await run(inside), [`${inside}\n`, 0]);
+  const [output, code] = await run(join(root, "missing"));
+  assert.match(output, /no such path/u);
+  assert.equal(code, -1);
 });

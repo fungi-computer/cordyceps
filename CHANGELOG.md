@@ -1,5 +1,35 @@
 # @fungi.computer/cordyceps
 
+## 0.5.6
+
+### Patch Changes
+
+- Changes since 0.5.5:
+
+  - fix(computer): keep a person's file name out of the daemon's log
+  - fix(computer): log a deleted path that has to stay
+  - fix(computer): refuse a push whole when the disk fills up in the middle
+  - fix(computer): run commands in the project's folders, and read on a full
+    disk
+  - fix(computer): keep the daemon's copy of a project out of memory
+  - fix(computer): take in the folder before applying what the Computer pushes
+  - fix(computer): never let a save wait behind queued folder walks
+  - fix(computer): type the opened file of an overwrite
+  - fix(computer): keep a program's file when closing the old one fails
+  - perf(computer): look at the files of an own disk without the thread pool
+  - perf(computer): stop reading an idle attached folder all the time
+  - perf(computer): look up one name without reading its whole folder
+  - fix(computer): remove only the daemon's own failed file
+  - perf(computer): write a new file straight to its place
+  - fix(computer): keep a file that is made again right after its deletion
+  - fix(computer): never save a file whose writer died half way
+  - fix(computer): keep open files and list what only the disk misses
+  - fix(computer): never save a file that a full disk cut off
+  - fix(cordyceps): count the files a guest itself failed to store
+  - fix(cordyceps): report the files a guest sync could not save
+  - fix(computer): isolate timed-out saves from shared sync
+  - fix(computer): cancel timed-out workspace synchronization
+
 ## 0.5.5
 
 ### Patch Changes

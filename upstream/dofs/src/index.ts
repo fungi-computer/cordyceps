@@ -6,6 +6,7 @@ export {
   type WorkspaceFilesystemOptions,
 } from "./fs/filesystem.js";
 export type { FindOptions, WorkspaceFoundEntry } from "./fs/find.js";
+export { gc } from "./fs/gc.js";
 export type {
   GrepOptions,
   WorkspaceGrepContextLine,

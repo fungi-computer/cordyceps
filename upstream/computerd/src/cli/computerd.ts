@@ -14,7 +14,8 @@ import {
   createWorkspaceServer,
   serveHTTPBatch,
 } from "@cloudflare/computer-rpc/server";
-import type { Database } from "@cloudflare/dofs";
+import { Database } from "@cloudflare/dofs";
+import { SQLiteTestStorage } from "@cloudflare/dofs/testing";
 import { WebSocket, WebSocketServer } from "ws";
 import { Runner } from "../exec/index.js";
 import type { ExecEvent as ComputerdExecEvent } from "../exec/types.js";
@@ -26,6 +27,7 @@ import {
   parseFuseMountMode,
   resolveFuseBackend,
 } from "../fuse/index.js";
+import { clearOldVersionsRegularly } from "../fuse/store.js";
 import { mountShim, type ShimMount } from "../shim/index.js";
 import { installLogging } from "./logger.js";
 
@@ -480,6 +482,7 @@ async function main(): Promise<void> {
   const { vfs, db, stopSync } = await createNodeVirtualFileSystem({
     upstream: upstreamClient?.sync,
   });
+  clearOldVersionsRegularly(db);
   const info: ComputerdInfo = { backend, mountPoint, port };
 
   let fuse: FuseMount | undefined;
@@ -497,7 +500,12 @@ async function main(): Promise<void> {
     await mkdir(mountPoint, { recursive: true });
 
     if (backend.kind === "shim") {
-      shim = await mountShim({ vfs, mountPoint });
+      shim = await mountShim({
+        vfs,
+        mountPoint,
+        // Its own sync loop reads the VFS; every other peer asks first.
+        ...(upstreamClient ? { pollIntervalMs: 250 } : {}),
+      });
       fuse = shim;
     } else {
       fuse = await mountFuse({
@@ -523,7 +531,10 @@ async function main(): Promise<void> {
     logMaxBytesOverride = parsed;
   }
   const runner = new Runner({
-    db,
+    // Commands and their output stay in memory: one that makes room must run when
+    // the disk is full and the store of files cannot grow.
+    db: new Database(new SQLiteTestStorage()),
+    files: db,
     // When we have a mount (real FUSE or the shim) point spawned
     // children at it so writes from exec flow through the VFS.
     ...(fuse !== undefined ? { cwd: mountPoint } : {}),
@@ -551,16 +562,22 @@ async function main(): Promise<void> {
     // files. Real FUSE doesn't need this — the kernel-FUSE driver
     // serves reads from the VFS directly.
     // Symmetric shim settles:
+    //   - beforeApply (push side): take in what changed on disk
+    //     first, so the pushed files meet it in the VFS and win.
     //   - afterApply (push side): wait for the VFS→disk flush so
     //     a subsequent `shell.exec` sees the just-pushed files.
     //   - beforeFetch (pull side): wait for the disk→VFS reconcile
     //     so a `Workspace.pull()` issued right after `shell.exec`
-    //     observes files the exec'd process just wrote, without
-    //     waiting on the next periodic poll tick.
+    //     observes files the exec'd process just wrote. A last save
+    //     always looks at every file.
     ...(shim
       ? {
+          beforeApply: async () => {
+            await shim.reconcileNow({ commandRanAt: runner.lastRanAt() });
+          },
           afterApply: () => shim.flush(),
-          beforeFetch: () => shim.reconcileNow(),
+          beforeFetch: ({ last }) =>
+            shim.reconcileNow(last ? {} : { commandRanAt: runner.lastRanAt() }),
         }
       : {}),
   });

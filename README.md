@@ -116,7 +116,9 @@ pnpm --filter @fungi.computer/cordyceps build:native
   `upstream/PROVENANCE.md` records the source revision and Botanical changes.
 - **Local uses the shim.** Local selects `FUSE_MOUNT=shim`, binds the daemon to
   an available port, and connects through loopback. Its host-side folder is
-  synchronized with the in-memory virtual filesystem.
+  synchronized with the in-memory virtual filesystem when a peer pushes or
+  fetches. An idle folder is not read again while the operating system reports
+  no change in it.
 - **The Computer container owns runtime startup.** Its image copies the bundle
   to `/opt/fungi/computerd.cjs`; the container init process starts it alongside
   the terminal service. The configured FUSE backend and container privileges

@@ -1,8 +1,9 @@
 import type { SyncRPC } from "@cloudflare/computer-rpc";
 import { pullOnce, tick } from "@cloudflare/computer-rpc/driver";
-import { Database, initializeSchema, SQLiteWorkspaceProvider } from "@cloudflare/dofs";
-import { SQLiteTestStorage } from "@cloudflare/dofs/testing";
+import { type Database, SQLiteWorkspaceProvider } from "@cloudflare/dofs";
 import { create, type VirtualFileSystem, VirtualProvider } from "@platformatic/vfs";
+
+import { openStore } from "./store.js";
 
 export type NodeVirtualFileSystem = VirtualFileSystem;
 
@@ -54,7 +55,7 @@ const EXTRA_VFS_METHODS = [
 export interface CreateOptions {
   // Optional upstream sync surface. When set, the local store
   // performs an initial pull on construction. When unset, computerd runs
-  // standalone against an in-memory store.
+  // standalone against an empty store.
   //
   // The caller owns the carrier (WebSocket, in-process direct
   // binding, or any future flavour). This package only needs the
@@ -86,9 +87,7 @@ export async function createNodeVirtualFileSystem(
   options: CreateOptions = {},
 ): Promise<NodeVfsHandle> {
   ensureVirtualProviderPrototype();
-  const storage = new SQLiteTestStorage();
-  const db = new Database(storage);
-  initializeSchema(db, () => Date.now());
+  const db = openStore();
 
   let stopSync = () => {};
   if (options.upstream !== undefined) {

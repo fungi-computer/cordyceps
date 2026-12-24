@@ -1,27 +1,39 @@
-/* global setTimeout */
+/* global console, process, setTimeout */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { ReadableStream } from "node:stream/web";
 import { newWebSocketRpcSession } from "@fungi.computer/capnweb";
 import { WebSocket, WebSocketServer } from "ws";
-import { existsSync } from "node:fs";
-import {
+import fs, { existsSync } from "node:fs";
+import files, {
+  chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   readlink,
   rename,
   rm,
+  stat,
   symlink,
+  truncate,
+  utimes,
   writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:net";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+import { performance } from "node:perf_hooks";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { after } from "node:test";
 import { fileURLToPath, URL } from "node:url";
+import { build } from "esbuild";
 import { bundleComputerd } from "../scripts/bundle.mjs";
 
 // Match the shipped daemon's one CommonJS graph: loading computerd through
@@ -38,8 +50,11 @@ await bundleComputerd({
       export { mountShim } from "./upstream/computerd/src/shim/shim.ts";
       export { makeFUSEOps } from "./upstream/computerd/src/fuse/driver.ts";
       export { createNodeVirtualFileSystem } from "./upstream/computerd/src/fuse/vfs.ts";
+      export { clearOldVersions, openStore } from "./upstream/computerd/src/fuse/store.ts";
       export { createSyncServer, acceptWebSocketSession } from "@cloudflare/computer-rpc/server";
       export { pullOnce, pushOnce } from "@cloudflare/computer-rpc/driver";
+      export { RpcTarget } from "@fungi.computer/capnweb";
+      export { readWatermark } from "@cloudflare/dofs";
       export { Database, initializeSchema, SQLiteWorkspaceProvider } from "@cloudflare/dofs";
       export { SQLiteTestStorage } from "@cloudflare/dofs/testing";
       export { rm as removeEntry } from "./upstream/dofs/src/fs/rm.ts";
@@ -55,10 +70,14 @@ const {
   mountShim,
   makeFUSEOps,
   createNodeVirtualFileSystem,
+  clearOldVersions,
+  openStore,
   createSyncServer,
   acceptWebSocketSession,
   pullOnce,
   pushOnce,
+  RpcTarget,
+  readWatermark,
   Database,
   initializeSchema,
   SQLiteWorkspaceProvider,
@@ -66,6 +85,39 @@ const {
   SQLiteTestStorage,
   listWriteBuffers,
 } = createRequire(import.meta.url)(fixturePath);
+
+// The hosted driver has its own DOFS origin tracking. Bundle its real graph
+// separately instead of substituting the daemon's different DOFS owner.
+const vendorRoot = fileURLToPath(
+  new URL("../../../forks/cloudflare-computer/vendor/", import.meta.url),
+);
+const vendorPath = join(fixtureDirectory, "host.cjs");
+await build({
+  stdin: {
+    contents: `
+    export { pullOnce, pushOnce } from "${vendorRoot}rpc/src/sync-driver.ts";
+    export { Database, initializeSchema, SQLiteWorkspaceProvider, readWatermark } from "@cloudflare/dofs";
+    export { SQLiteTestStorage } from "@cloudflare/dofs/testing";
+  `,
+    resolveDir: packageRoot,
+    sourcefile: "host-fixture.ts",
+    loader: "ts",
+  },
+  outfile: vendorPath,
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  alias: {
+    "@cloudflare/dofs/testing": join(vendorRoot, "dofs/src/testing.ts"),
+    "@cloudflare/dofs": join(vendorRoot, "dofs/src/index.ts"),
+  },
+});
+const vendor = createRequire(import.meta.url)(vendorPath);
+function emptyHostComputer() {
+  const db = new vendor.Database(new vendor.SQLiteTestStorage());
+  vendor.initializeSchema(db, () => Date.now());
+  return { db, fs: new vendor.SQLiteWorkspaceProvider(db) };
+}
 
 const text = (path) => readFile(path, "utf8");
 const isLink = async (path) => (await lstat(path)).isSymbolicLink();
@@ -84,25 +136,28 @@ function emptyComputer() {
   };
 }
 
+/** The shims to end before their folder goes away: a watch loop may be writing. */
+const mounted = new Map();
+
 /** One attached folder served by the real shim, synced as the Computer does. */
-async function attach(t, root, computer = emptyComputer()) {
+async function attach(t, root, computer = emptyComputer(), options = {}) {
   const { vfs, db } = await createNodeVirtualFileSystem();
-  // Only the explicit settles below read the disk, so no step waits on a tick.
-  const shim = await mountShim({
-    vfs,
-    mountPoint: root,
-    pollIntervalMs: 60_000,
-  });
-  t.after(() => shim.unmount());
+  const shim = await mountShim({ vfs, mountPoint: root, ...options });
+  mounted.set(root, [...(mounted.get(root) ?? []), shim]);
+  // Every save here is one while no command runs, as the daemon asks for it.
   const rpc = createSyncServer(db, {
+    beforeApply: async () => {
+      await shim.reconcileNow({ commandRanAt: 0 });
+    },
     afterApply: () => shim.flush(),
-    beforeFetch: () => shim.reconcileNow(),
+    beforeFetch: () => shim.reconcileNow({ commandRanAt: 0 }),
   });
   return {
     ...computer,
     computer,
     vfs,
     shim,
+    rpc,
     pull: () => pullOnce(computer.db, rpc),
     push: () => pushOnce(computer.db, rpc),
   };
@@ -111,8 +166,11 @@ async function attach(t, root, computer = emptyComputer()) {
 /** `attached/` is shared. `outside/` sits beside it and must never change. */
 async function fixture(t) {
   const work = await mkdtemp(join(tmpdir(), "computerd-shim-"));
-  t.after(() => rm(work, { recursive: true, force: true }));
   const root = join(work, "attached");
+  t.after(async () => {
+    for (const shim of mounted.get(root) ?? []) await shim.unmount();
+    await rm(work, { recursive: true, force: true });
+  });
   const outside = join(work, "outside");
   await mkdir(join(root, "important/sub"), { recursive: true });
   await writeFile(join(root, "important/keep.txt"), "keep\n");
@@ -217,6 +275,889 @@ test("one entry that cannot be written does not stop the watch loop", async (t) 
   );
   assert.equal(await text(join(root, "taken/mine.txt")), "mine\n");
 });
+
+/** One byte more than Node reads in one call; sparse, so it costs no disk. */
+async function tooLarge(path) {
+  await writeFile(path, "");
+  await truncate(path, 2 ** 31);
+}
+
+test("a pull names what it could not save, and nothing else", async (t) => {
+  const { root } = await fixture(t);
+  const logged = [];
+  for (const level of ["error", "warn", "log"])
+    t.mock.method(console, level, (...line) => logged.push(line));
+  await tooLarge(join(root, "important/video-secret.raw"));
+  // Never saved by design, so not a file anybody expects to keep.
+  await mkdir(join(root, "node_modules/pkg"), { recursive: true });
+  await tooLarge(join(root, "node_modules/pkg/blob.bin"));
+  const socket = createServer().listen(join(root, "app.sock"));
+  await once(socket, "listening");
+  t.after(() => socket.close());
+  const side = await attach(t, root);
+
+  const unsavedFiles = {
+    paths: [`${root}/important/video-secret.raw`],
+    total: 1,
+  };
+  const first = await side.pull();
+  assert.deepEqual(first.unsavedFiles, unsavedFiles);
+  assert.equal(side.fs.existsSync(`${root}/important/keep.txt`), true);
+  // Nothing changed since, so this pull ends early: it must still say so.
+  const second = await side.pull();
+  assert.equal(second.applied, 0);
+  assert.deepEqual(second.unsavedFiles, unsavedFiles);
+  // The Hub's own driver reads the same report.
+  const host = emptyHostComputer();
+  const hosted = await vendor.pullOnce(host.db, side.rpc);
+  assert.deepEqual(hosted.unsavedFiles, unsavedFiles);
+
+  assert.equal(logged.length, 1, "said once, however often it is retried");
+  assert.doesNotMatch(JSON.stringify(logged), /video-secret|important|raw/u);
+
+  await rm(join(root, "important/video-secret.raw"));
+  assert.equal("unsavedFiles" in (await side.pull()), false);
+});
+
+test("a long list is counted whole and names the first 20", async (t) => {
+  const { root } = await fixture(t);
+  t.mock.method(console, "error", () => undefined);
+  for (let index = 0; index < 23; index++)
+    await tooLarge(join(root, `big-${String(index).padStart(2, "0")}`));
+  const side = await attach(t, root);
+  const { unsavedFiles } = await side.pull();
+  assert.equal(unsavedFiles.total, 23);
+  assert.equal(unsavedFiles.paths.length, 20);
+  assert.equal(unsavedFiles.paths[0], `${root}/big-00`);
+  assert.equal(unsavedFiles.paths[19], `${root}/big-19`);
+});
+
+const outOfMemory = () => {
+  throw Object.assign(new Error("cannot store /secret-name"), {
+    code: "SQLITE_NOMEM",
+  });
+};
+
+test("a store that refuses a file fails the save, but keeps every other file", async (t) => {
+  const { root } = await fixture(t);
+  const logged = [];
+  t.mock.method(console, "error", (...line) => logged.push(line));
+  await tooLarge(join(root, "disk.raw"));
+  await writeFile(join(root, "important/secret-name.db"), "rows\n");
+  // Never saved by design, so its failure is nobody's loss.
+  await mkdir(join(root, "node_modules/pkg"), { recursive: true });
+  await writeFile(join(root, "node_modules/pkg/index.js"), "code\n");
+  const side = await attach(t, root);
+  await side.pull();
+  await writeFile(join(root, "important/secret-name.db"), "more rows\n");
+  await writeFile(join(root, "important/keep.txt"), "kept again\n");
+  await writeFile(join(root, "node_modules/pkg/index.js"), "more code\n");
+  const write = side.vfs.writeFileSync.bind(side.vfs);
+  const refusing = t.mock.method(side.vfs, "writeFileSync", (path, ...rest) =>
+    /secret-name|node_modules/u.test(path)
+      ? outOfMemory()
+      : write(path, ...rest),
+  );
+
+  const unsavedFiles = {
+    paths: [`${root}/disk.raw`, `${root}/important/secret-name.db`],
+    total: 2,
+    failed: 1,
+  };
+  assert.deepEqual((await side.pull()).unsavedFiles, unsavedFiles);
+  assert.equal(
+    side.fs.readFileSync(`${root}/important/keep.txt`, "utf8"),
+    "kept again\n",
+  );
+  const host = emptyHostComputer();
+  const hosted = await vendor.pullOnce(host.db, side.rpc);
+  assert.deepEqual(hosted.unsavedFiles, unsavedFiles);
+  assert.doesNotMatch(JSON.stringify(logged), /secret-name/u);
+
+  // Room again: the same file is taken, and only the large one is left out.
+  refusing.mock.restore();
+  assert.deepEqual((await side.pull()).unsavedFiles, {
+    paths: [`${root}/disk.raw`],
+    total: 1,
+  });
+  assert.equal(
+    side.fs.readFileSync(`${root}/important/secret-name.db`, "utf8"),
+    "more rows\n",
+  );
+});
+
+test("a folder the store cannot create fails the save until it can", async (t) => {
+  const { root } = await fixture(t);
+  t.mock.method(console, "error", () => undefined);
+  const side = await attach(t, root);
+  await side.pull();
+  await mkdir(join(root, "empty"));
+  const refusing = t.mock.method(side.vfs, "mkdirSync", outOfMemory);
+  assert.deepEqual((await side.pull()).unsavedFiles, {
+    paths: [`${root}/empty/`],
+    total: 1,
+    failed: 1,
+  });
+  refusing.mock.restore();
+  assert.equal("unsavedFiles" in (await side.pull()), false);
+  assert.equal(side.fs.existsSync(`${root}/empty`), true);
+});
+
+test("a deletion the store refuses fails the save and is tried again", async (t) => {
+  const { root } = await fixture(t);
+  t.mock.method(console, "error", () => undefined);
+  const side = await attach(t, root);
+  await side.pull();
+  await rm(join(root, "cloned/README"));
+  const refusing = t.mock.method(side.vfs, "unlinkSync", outOfMemory);
+  assert.deepEqual((await side.pull()).unsavedFiles, {
+    paths: [`${root}/cloned/README`],
+    total: 1,
+    failed: 1,
+  });
+  refusing.mock.restore();
+  assert.equal("unsavedFiles" in (await side.pull()), false);
+  assert.equal(side.fs.existsSync(`${root}/cloned/README`), false);
+});
+
+test("a file the Computer replaced meanwhile is reported, not dropped", async (t) => {
+  const { root } = await fixture(t);
+  storeInMemory(t);
+  t.mock.method(console, "error", () => undefined);
+  const side = await attach(t, root);
+  await side.shim.reconcileNow();
+  // Both sides made `taken` and neither has seen the other's.
+  await writeFile(join(root, "taken"), "mine\n");
+  side.vfs.mkdirSync(`${root}/taken`);
+  assert.deepEqual((await side.shim.reconcileNow()).unsavedFiles, {
+    paths: [`${root}/taken`],
+    total: 1,
+  });
+});
+
+/** The most bytes this process may put in one file, as the kernel enforces it. */
+const limitFileSize = (bytes) =>
+  spawnSync("prlimit", [`--pid=${process.pid}`, `--fsize=${bytes}:`]).status ===
+  0;
+const canLimit = limitFileSize("unlimited");
+
+/**
+ * A disk with room for the first 100,000 bytes of a file and no more: the write
+ * is cut off part way, as on a full disk. Returns how to give the room back.
+ */
+function fullDisk(t) {
+  assert.equal(limitFileSize(100_000), true);
+  const free = () => assert.equal(limitFileSize("unlimited"), true);
+  t.after(free);
+  return free;
+}
+
+/**
+ * That limit holds for every file of this process, so also for the store, which
+ * has room here: no folder takes its file, and it is in memory.
+ */
+function storeInMemory(t) {
+  t.mock.method(fs, "mkdtempSync", () => {
+    throw new Error("no room for a store");
+  });
+}
+
+const fullDiskTest = { skip: canLimit ? false : "needs prlimit" };
+const saved = Buffer.alloc(1_500_000, "saved ");
+
+test(
+  "waking on a full disk leaves no cut-off file and saves none",
+  fullDiskTest,
+  async (t) => {
+    const { root } = await fixture(t);
+    storeInMemory(t);
+    t.mock.method(console, "error", () => undefined);
+    t.mock.method(console, "warn", () => undefined);
+    const side = await attach(t, root);
+    await side.pull();
+    side.fs.writeFileSync(`${root}/important/rows.db`, saved);
+    side.fs.writeFileSync(`${root}/important/small.txt`, "small\n");
+    const free = fullDisk(t);
+    await side.push();
+    assert.deepEqual((await readdir(join(root, "important"))).sort(), [
+      "keep.txt",
+      "small.txt",
+      "sub",
+    ]);
+    const unplacedFiles = { paths: [`${root}/important/rows.db`], total: 1 };
+    for (const save of ["first", "second"]) {
+      const pulled = await side.pull();
+      assert.deepEqual(pulled.unplacedFiles, unplacedFiles, save);
+      // The Computer has it whole, so nobody is asked to give it up.
+      assert.equal("unsavedFiles" in pulled, false);
+      assert.deepEqual(
+        side.fs.readFileSync(`${root}/important/rows.db`),
+        saved,
+      );
+    }
+    // The Hub's own driver reads the same list.
+    const host = emptyHostComputer();
+    const hosted = await vendor.pullOnce(host.db, side.rpc);
+    assert.deepEqual(hosted.unplacedFiles, unplacedFiles);
+    assert.equal("unsavedFiles" in hosted, false);
+    // Room again: the next save puts the file in place without being told to.
+    free();
+    assert.equal("unplacedFiles" in (await side.pull()), false);
+    assert.deepEqual(await readFile(join(root, "important/rows.db")), saved);
+    assert.deepEqual(side.fs.readFileSync(`${root}/important/rows.db`), saved);
+  },
+);
+
+test(
+  "an edit from outside on a full disk keeps the old file and the edit",
+  fullDiskTest,
+  async (t) => {
+    const { root } = await fixture(t);
+    storeInMemory(t);
+    t.mock.method(console, "error", () => undefined);
+    t.mock.method(console, "warn", () => undefined);
+    const file = join(root, "important/keep.txt");
+    await chmod(file, 0o750);
+    const side = await attach(t, root);
+    await side.pull();
+    side.fs.writeFileSync(file, saved);
+    const free = fullDisk(t);
+    await side.push();
+    for (const save of ["first", "second"]) {
+      assert.deepEqual(
+        (await side.pull()).unplacedFiles,
+        { paths: [file], total: 1 },
+        save,
+      );
+      assert.equal(await text(file), "keep\n");
+      assert.deepEqual(side.fs.readFileSync(file), saved);
+    }
+    assert.deepEqual((await readdir(join(root, "important"))).sort(), [
+      "keep.txt",
+      "sub",
+    ]);
+    free();
+    assert.equal("unplacedFiles" in (await side.pull()), false);
+    assert.deepEqual(await readFile(file), saved);
+    assert.equal((await lstat(file)).mode & 0o7777, 0o750);
+  },
+);
+
+test(
+  "a file a program writes while an edit waits for room is still its save",
+  fullDiskTest,
+  async (t) => {
+    const { root } = await fixture(t);
+    storeInMemory(t);
+    t.mock.method(console, "error", () => undefined);
+    t.mock.method(console, "warn", () => undefined);
+    const file = join(root, "important/keep.txt");
+    const side = await attach(t, root);
+    await side.pull();
+    side.fs.writeFileSync(file, saved);
+    const free = fullDisk(t);
+    await side.push();
+    await writeFile(file, "written by a program\n");
+    // Also when the daemon looks at the failed entry again before the save.
+    await side.shim.flush();
+    assert.equal("unplacedFiles" in (await side.pull()), false);
+    assert.equal(side.fs.readFileSync(file, "utf8"), "written by a program\n");
+    free();
+    await side.pull();
+    assert.equal(await text(file), "written by a program\n");
+  },
+);
+
+test("a file made again right after its deletion was saved stays", async (t) => {
+  const { root } = await fixture(t);
+  const file = join(root, "important/keep.txt");
+  const side = await attach(t, root);
+  await side.pull();
+  await rm(file);
+  await side.pull();
+  // The watch loop has yet to hear of the deletion the pull made in the store.
+  await writeFile(file, "made again\n");
+  side.vfs.writeFileSync(`${root}/after.txt`, "later\n");
+  await until("the watch loop to pass the deletion", () =>
+    existsSync(join(root, "after.txt")),
+  );
+  assert.equal(await text(file), "made again\n");
+  await side.pull();
+  assert.equal(side.fs.readFileSync(file, "utf8"), "made again\n");
+});
+
+/** How often the folder itself is read; every full check reads it once. */
+function countChecks(t, root) {
+  const read = files.readdir;
+  let count = 0;
+  t.mock.method(files, "readdir", (path, ...rest) => {
+    if (path === root) count++;
+    return read(path, ...rest);
+  });
+  return () => count;
+}
+
+/** Save until two saves in a row found nothing to look at. */
+async function untilIdle(side, checks) {
+  await until("the folder's reports to be believed", async () => {
+    const before = checks();
+    await side.pull();
+    await side.pull();
+    return checks() === before;
+  });
+}
+
+test("a folder nobody touches is not read again", async (t) => {
+  const { root } = await fixture(t);
+  const checks = countChecks(t, root);
+  const side = await attach(t, root);
+  await untilIdle(side, checks);
+  const before = checks();
+  await new Promise((resolve) => setTimeout(resolve, 1_200));
+  assert.equal(checks(), before, "nothing reads the folder without a request");
+  for (let save = 0; save < 5; save++) await side.pull();
+  assert.equal(checks(), before);
+  // After a command, and for a last save, every file is looked at.
+  await side.shim.reconcileNow({ commandRanAt: performance.now() });
+  await side.shim.reconcileNow();
+  assert.equal(checks(), before + 2);
+});
+
+test("a save does not wait behind walks that a timer queued", async (t) => {
+  const { root } = await fixture(t);
+  const read = files.readdir;
+  t.mock.method(files, "readdir", async (path, ...rest) => {
+    if (path === root) await new Promise((resolve) => setTimeout(resolve, 100));
+    return await read(path, ...rest);
+  });
+  const checks = countChecks(t, root);
+  // Nothing is believed here, so the timer walks each time.
+  const side = await attach(t, root, emptyComputer(), {
+    pollIntervalMs: 5,
+    watchedFoldersMax: 0,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  const before = checks();
+  await side.pull();
+  assert.ok(checks() - before <= 2, `${checks() - before} walks`);
+});
+
+test("the next save has every kind of change in an idle folder", async (t) => {
+  const { root, outside } = await fixture(t);
+  const checks = countChecks(t, root);
+  const side = await attach(t, root);
+  const at = (path) => join(root, path);
+  const saved = (path) => side.fs.readFileSync(at(path), "utf8");
+  const next = async (change) => {
+    await untilIdle(side, checks);
+    await change();
+    await side.pull();
+  };
+
+  await next(() => writeFile(at("important/sub/deep.txt"), "edited\n"));
+  assert.equal(saved("important/sub/deep.txt"), "edited\n");
+  // An editor's save: a new file takes the old one's name.
+  await next(async () => {
+    await writeFile(at("important/new"), "replaced\n");
+    await rename(at("important/new"), at("important/keep.txt"));
+  });
+  assert.equal(saved("important/keep.txt"), "replaced\n");
+  await next(() => rm(at("important/sub/deep.txt")));
+  assert.equal(side.fs.existsSync(at("important/sub/deep.txt")), false);
+  // Folders made since the last check, with files in them at once and later.
+  await next(async () => {
+    await mkdir(at("a/b/c"), { recursive: true });
+    await writeFile(at("a/b/c/one"), "1\n");
+  });
+  assert.equal(saved("a/b/c/one"), "1\n");
+  await next(() => writeFile(at("a/b/c/two"), "2\n"));
+  assert.equal(saved("a/b/c/two"), "2\n");
+  // Another folder takes the place of one that moved away.
+  await next(async () => {
+    await rename(at("a"), join(outside, "a"));
+    await mkdir(at("a/b/c"), { recursive: true });
+  });
+  assert.equal(side.fs.existsSync(at("a/b/c/one")), false);
+  await next(() => writeFile(at("a/b/c/three"), "3\n"));
+  assert.equal(saved("a/b/c/three"), "3\n");
+  // One that moved in, and its files after that.
+  await next(() => rename(join(outside, "a"), at("moved")));
+  assert.equal(saved("moved/b/c/one"), "1\n");
+  await next(() => writeFile(at("moved/b/c/one"), "later\n"));
+  assert.equal(saved("moved/b/c/one"), "later\n");
+  await next(() => symlink("important", at("link")));
+  assert.equal(side.fs.lstatSync(at("link")).isSymbolicLink(), true);
+});
+
+for (const person of ["file", "folder"])
+  test(`a new ${person} meets the Computer's entry of that name before it is applied`, async (t) => {
+    const { root } = await fixture(t);
+    const side = await attach(t, root);
+    await side.pull();
+    await side.push();
+    await side.pull();
+    const x = join(root, "x");
+    // Since the last save, so neither side has heard of the other's.
+    if (person === "file") {
+      await writeFile(x, "the person's");
+      side.fs.mkdirSync(x);
+      side.fs.writeFileSync(join(x, "a"), "the Computer's");
+    } else {
+      await mkdir(x);
+      await writeFile(join(x, "a"), "the person's");
+      side.fs.writeFileSync(x, "the Computer's");
+    }
+    await side.push();
+    const placed = person === "file" ? join(x, "a") : x;
+    assert.equal(await text(placed), "the Computer's");
+    for (const step of [side.pull, side.push, side.pull]) await step();
+    assert.equal(await text(placed), "the Computer's");
+    assert.equal(side.fs.readFileSync(placed, "utf8"), "the Computer's");
+  });
+
+test("an edit during a check is in the next save", async (t) => {
+  const { root } = await fixture(t);
+  const checks = countChecks(t, root);
+  const side = await attach(t, root);
+  await untilIdle(side, checks);
+  const file = join(root, "cloned/README");
+  await writeFile(join(root, "zz-last"), "makes the next save look\n");
+  const look = fs.lstatSync;
+  const mocked = t.mock.method(fs, "lstatSync", (path, ...rest) => {
+    const entry = look(path, ...rest);
+    if (path === file) {
+      mocked.mock.restore();
+      fs.writeFileSync(file, "after the look at it\n");
+    }
+    return entry;
+  });
+  await side.pull();
+  await side.pull();
+  assert.equal(side.fs.readFileSync(file, "utf8"), "after the look at it\n");
+});
+
+test(
+  "a folder whose changes the system does not report is read at every save",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root } = await fixture(t);
+    const checks = countChecks(t, root);
+    const kind = files.statfs;
+    const network = t.mock.method(files, "statfs", async (path) => ({
+      ...(await kind(path)),
+      type: 0x6969, // NFS
+    }));
+    const cases = [
+      ["on a network drive", {}],
+      ["with more folders than it may watch", { watchedFoldersMax: 2 }],
+    ];
+    for (const [why, options] of cases) {
+      const side = await attach(t, root, emptyComputer(), options);
+      await side.pull();
+      await writeFile(join(root, "edit.txt"), why);
+      await side.pull();
+      assert.equal(side.fs.readFileSync(join(root, "edit.txt"), "utf8"), why);
+      const before = checks();
+      for (let save = 0; save < 3; save++) await side.pull();
+      assert.equal(checks(), before + 3, why);
+      await side.shim.unmount();
+      network.mock.restore();
+    }
+  },
+);
+
+test(
+  "a change without a report is saved within a minute, and then at every save",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root, outside } = await fixture(t);
+    // A write through a name outside the folder is reported there, not here.
+    const file = join(root, "important/keep.txt");
+    await link(file, join(outside, "same-file"));
+    const checks = countChecks(t, root);
+    const side = await attach(t, root);
+    await untilIdle(side, checks);
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    const edit = async (text) => {
+      await writeFile(join(outside, "same-file"), text);
+      now += 5_000;
+      await side.pull();
+      return side.fs.readFileSync(file, "utf8");
+    };
+    assert.equal(await edit("first\n"), "keep\n");
+    now += 60_000;
+    assert.equal(await edit("first\n"), "first\n");
+    assert.equal(await edit("the second\n"), "the second\n");
+    assert.equal(await edit("and the third\n"), "and the third\n");
+  },
+);
+
+test("a lookup in a folder with very many files reads one entry of it", () => {
+  const { db, fs } = emptyComputer();
+  fs.mkdirSync("/many");
+  const statements = [];
+  const all = db.all.bind(db);
+  db.all = (sql, ...values) => {
+    statements.push([sql, values]);
+    return all(sql, ...values);
+  };
+  assert.equal(fs.existsSync("/many/file"), false);
+  const plan = statements
+    .filter(([sql]) => sql.includes("vfs_dirents"))
+    .flatMap(([sql, values]) => all(`EXPLAIN QUERY PLAN ${sql}`, ...values))
+    .map(({ detail }) => detail);
+  assert.ok(
+    plan.some((step) => step.includes("(parent_inode=? AND name=?)")),
+    plan.join("\n"),
+  );
+});
+
+test("a half-written file a dead daemon left is never saved and goes away", async (t) => {
+  const { root } = await fixture(t);
+  const name = ".computerd-3f0c1f0e-7d4b-4f60-9d5c-0a1b2c3d4e5f.partial";
+  const left = join(root, "important", name);
+  await writeFile(left, "half");
+  const side = await attach(t, root);
+  assert.equal("unsavedFiles" in (await side.pull()), false);
+  assert.equal(side.fs.existsSync(left), false);
+  // Another daemon on the same folder may be writing it right now.
+  assert.equal(existsSync(left), true);
+  await utimes(left, 1, 1);
+  await side.pull();
+  assert.equal(existsSync(left), false);
+  assert.equal(side.fs.existsSync(left), false);
+});
+
+test(
+  "a file marked read-only is not replaced",
+  { skip: process.getuid?.() === 0 },
+  async (t) => {
+    const { root } = await fixture(t);
+    t.mock.method(console, "error", () => undefined);
+    t.mock.method(console, "warn", () => undefined);
+    const file = join(root, "important/keep.txt");
+    const side = await attach(t, root);
+    await side.pull();
+    await chmod(file, 0o440);
+    side.fs.writeFileSync(file, "changed\n");
+    await side.push();
+    assert.equal(await text(file), "keep\n");
+    assert.deepEqual((await side.pull()).unplacedFiles, {
+      paths: [file],
+      total: 1,
+    });
+    assert.equal(side.fs.readFileSync(file, "utf8"), "changed\n");
+  },
+);
+
+/** Run `act` when the daemon next starts a partial file. */
+function whenWriting(t, act) {
+  const write = files.writeFile;
+  const mocked = t.mock.method(files, "writeFile", async (path, ...rest) => {
+    if (!/\.computerd-.*\.partial$/u.test(String(path)))
+      return write(path, ...rest);
+    mocked.mock.restore();
+    await act();
+    return write(path, ...rest);
+  });
+}
+
+for (const full of [true, false])
+  test(
+    `a program's edit while the daemon writes is saved, ${full ? "also on a full disk" : "not written over"}`,
+    fullDiskTest,
+    async (t) => {
+      const { root } = await fixture(t);
+      storeInMemory(t);
+      t.mock.method(console, "error", () => undefined);
+      t.mock.method(console, "warn", () => undefined);
+      const file = join(root, "important/keep.txt");
+      const side = await attach(t, root);
+      await side.pull();
+      side.fs.writeFileSync(file, saved);
+      if (full) fullDisk(t);
+      let edited = false;
+      whenWriting(t, async () => {
+        await writeFile(file, "written meanwhile\n");
+        edited = true;
+      });
+      await side.push();
+      assert.equal(edited, true);
+      await side.pull();
+      assert.equal(side.fs.readFileSync(file, "utf8"), "written meanwhile\n");
+      assert.equal(await text(file), "written meanwhile\n");
+    },
+  );
+
+test("a file a program makes where the daemon puts a new one is kept", async (t) => {
+  const { root } = await fixture(t);
+  t.mock.method(console, "error", () => undefined);
+  t.mock.method(console, "warn", () => undefined);
+  const file = join(root, "important/new.txt");
+  const side = await attach(t, root);
+  await side.pull();
+  side.fs.writeFileSync(file, "from outside\n");
+  const open = files.open;
+  t.mock.method(files, "open", async (path, ...rest) => {
+    if (path === file) await writeFile(file, "from a program\n");
+    return open(path, ...rest);
+  });
+  await side.push();
+  assert.equal(await text(file), "from a program\n");
+  await side.pull();
+  assert.equal(side.fs.readFileSync(file, "utf8"), "from a program\n");
+});
+
+test(
+  "a file that takes a folder's place waits for room too",
+  fullDiskTest,
+  async (t) => {
+    const { root } = await fixture(t);
+    storeInMemory(t);
+    t.mock.method(console, "error", () => undefined);
+    t.mock.method(console, "warn", () => undefined);
+    const side = await attach(t, root);
+    await side.pull();
+    const path = `${root}/important`;
+    side.remove(path);
+    side.fs.writeFileSync(path, saved);
+    const free = fullDisk(t);
+    await side.push();
+    assert.equal(existsSync(path), false);
+    for (const save of ["first", "second"]) {
+      const { unplacedFiles } = await side.pull();
+      assert.deepEqual(unplacedFiles, { paths: [path], total: 1 }, save);
+      assert.deepEqual(side.fs.readFileSync(path), saved);
+    }
+    free();
+    assert.equal("unplacedFiles" in (await side.pull()), false);
+    assert.deepEqual(await readFile(path), saved);
+  },
+);
+
+/** Every opened `path` gets this done to its handle first. */
+function onOpen(t, path, change) {
+  const { open } = files;
+  t.mock.method(files, "open", async (opened, ...rest) => {
+    const handle = await open(opened, ...rest);
+    if (opened === path) change(handle);
+    return handle;
+  });
+}
+
+test("a program's file that took the place of a failed new one stays", async (t) => {
+  const { root } = await fixture(t);
+  t.mock.method(console, "error", () => undefined);
+  t.mock.method(console, "warn", () => undefined);
+  const side = await attach(t, root);
+  await side.pull();
+  const file = join(root, "important/new.txt");
+  let full = true;
+  onOpen(t, file, (handle) => {
+    if (!full) return;
+    handle.writeFile = async () => {
+      await writeFile(join(root, "finished"), "from a program\n");
+      await files.rename(join(root, "finished"), file);
+      throw Object.assign(new Error("full"), { code: "ENOSPC" });
+    };
+  });
+  side.fs.writeFileSync(file, "from outside\n");
+  await side.push();
+  assert.equal(await text(file), "from a program\n");
+  full = false;
+  await side.pull();
+  assert.equal(side.fs.readFileSync(file, "utf8"), "from a program\n");
+});
+
+for (const [what, name] of [
+  ["new", "new.bin"],
+  ["existing", "keep.txt"],
+])
+  test(`a disk that is full only at close never gets its ${what} file saved`, async (t) => {
+    const { root } = await fixture(t);
+    t.mock.method(console, "error", () => undefined);
+    t.mock.method(console, "warn", () => undefined);
+    const side = await attach(t, root);
+    await side.pull();
+    const file = join(root, "important", name);
+    let full = true;
+    onOpen(t, file, (handle) => {
+      const { close } = handle;
+      handle.close = async () => {
+        if (full) await handle.truncate(1_000);
+        await close.call(handle);
+        if (full) throw Object.assign(new Error("quota"), { code: "EDQUOT" });
+      };
+    });
+    side.fs.writeFileSync(file, saved);
+    await side.push();
+    for (const save of ["first", "second"]) {
+      const { unplacedFiles } = await side.pull();
+      assert.deepEqual(unplacedFiles, { paths: [file], total: 1 }, save);
+      assert.deepEqual(side.fs.readFileSync(file), saved, save);
+    }
+    if (what === "new") assert.equal(existsSync(file), false);
+    full = false;
+    assert.equal("unplacedFiles" in (await side.pull()), false);
+    assert.deepEqual(await readFile(file), saved);
+  });
+
+test("a program's file that took the place of one that failed at close stays", async (t) => {
+  const { root } = await fixture(t);
+  t.mock.method(console, "error", () => undefined);
+  t.mock.method(console, "warn", () => undefined);
+  const side = await attach(t, root);
+  await side.pull();
+  const file = join(root, "important/keep.txt");
+  let full = true;
+  onOpen(t, file, (handle) => {
+    const { close } = handle;
+    handle.close = async () => {
+      await close.call(handle);
+      if (!full) return;
+      await writeFile(join(root, "finished"), "from a program\n");
+      await files.rename(join(root, "finished"), file);
+      throw Object.assign(new Error("quota"), { code: "EDQUOT" });
+    };
+  });
+  side.fs.writeFileSync(file, "from outside\n");
+  await side.push();
+  full = false;
+  await side.pull();
+  assert.equal(await text(file), "from a program\n");
+  assert.equal(side.fs.readFileSync(file, "utf8"), "from a program\n");
+});
+
+test("a program that has the file open goes on writing to the same file", async (t) => {
+  const { root } = await fixture(t);
+  const path = join(root, "important/rows.db");
+  const database = new DatabaseSync(path);
+  t.after(() => database.close());
+  database.exec("CREATE TABLE rows (name TEXT)");
+  const other = join(root, "important/other-name.db");
+  await link(path, other);
+  const side = await attach(t, root);
+  await side.pull();
+  const { ino } = await lstat(path);
+
+  // An edit from outside: the same database with one more row.
+  const copy = join(fixtureDirectory, "copy.db");
+  await writeFile(copy, side.fs.readFileSync(path));
+  const outside = new DatabaseSync(copy);
+  outside.exec("INSERT INTO rows VALUES ('from outside')");
+  outside.close();
+  side.fs.writeFileSync(path, await readFile(copy));
+  await side.push();
+  assert.equal((await lstat(path)).ino, ino);
+  database.exec("INSERT INTO rows VALUES ('from the open program')");
+
+  await side.pull();
+  await writeFile(copy, side.fs.readFileSync(path));
+  const stored = new DatabaseSync(copy);
+  assert.deepEqual(
+    stored
+      .prepare("SELECT name FROM rows ORDER BY rowid")
+      .all()
+      .map(({ name }) => name),
+    ["from outside", "from the open program"],
+  );
+  stored.close();
+  assert.deepEqual(await readFile(other), await readFile(path));
+});
+
+test(
+  "a file whose write fails after it began gets its old bytes back",
+  fullDiskTest,
+  async (t) => {
+    const { root } = await fixture(t);
+    storeInMemory(t);
+    t.mock.method(console, "error", () => undefined);
+    t.mock.method(console, "warn", () => undefined);
+    const file = join(root, "important/keep.txt");
+    const old = Buffer.alloc(90_000, "old ");
+    await writeFile(file, old);
+    const side = await attach(t, root);
+    await side.pull();
+    // The 60,000 more bytes fit in a file of their own, but not at its end.
+    const edit = Buffer.alloc(150_000, "edit ");
+    side.fs.writeFileSync(file, edit);
+    const free = fullDisk(t);
+    await side.push();
+    assert.deepEqual(await readFile(file), old);
+    assert.deepEqual((await side.pull()).unplacedFiles, {
+      paths: [file],
+      total: 1,
+    });
+    assert.deepEqual(side.fs.readFileSync(file), edit);
+    free();
+    assert.equal("unplacedFiles" in (await side.pull()), false);
+    assert.deepEqual(await readFile(file), edit);
+    // A shorter version leaves nothing of the longer one behind.
+    side.fs.writeFileSync(file, "short\n");
+    await side.push();
+    assert.equal(await text(file), "short\n");
+  },
+);
+
+test("a file that could not be put back is never taken for an edit", async (t) => {
+  const { root } = await fixture(t);
+  t.mock.method(console, "error", () => undefined);
+  t.mock.method(console, "warn", () => undefined);
+  const file = join(root, "important/keep.txt");
+  const old = Buffer.alloc(90_000, "old ");
+  const edit = Buffer.alloc(90_000, "edit ");
+  await writeFile(file, old);
+  const side = await attach(t, root);
+  await side.pull();
+  side.fs.writeFileSync(file, edit);
+
+  // The disk takes half of the edit, and then nothing more.
+  let broken = true;
+  const open = files.open;
+  t.mock.method(files, "open", async (path, ...rest) => {
+    const handle = await open(path, ...rest);
+    if (path !== file || !broken) return handle;
+    const write = handle.write.bind(handle);
+    handle.write = async (bytes, from, length, at) => {
+      if (length !== 90_000) throw new Error("The disk is broken");
+      return write(bytes, from, length / 2, at);
+    };
+    handle.truncate = () => Promise.reject(new Error("The disk is broken"));
+    return handle;
+  });
+  await side.push();
+  const mixture = await readFile(file);
+  assert.notDeepEqual(mixture, old);
+  assert.notDeepEqual(mixture, edit);
+  for (const save of ["first", "second"]) {
+    const { unplacedFiles } = await side.pull();
+    assert.deepEqual(unplacedFiles, { paths: [file], total: 1 }, save);
+    assert.deepEqual(side.fs.readFileSync(file), edit, save);
+  }
+  broken = false;
+  assert.equal("unplacedFiles" in (await side.pull()), false);
+  assert.deepEqual(await readFile(file), edit);
+});
+
+for (const closed of ["important", "."])
+  test(
+    `a file is written although ${closed === "." ? "the shared folder's root" : "its own folder"} takes no new files`,
+    { skip: process.getuid?.() === 0 },
+    async (t) => {
+      const { root } = await fixture(t);
+      const side = await attach(t, root);
+      await side.pull();
+      await chmod(join(root, closed), 0o555);
+      side.fs.writeFileSync(`${root}/important/keep.txt`, "a longer line\n");
+      await side.push();
+      await chmod(join(root, closed), 0o755);
+      assert.equal(
+        await text(join(root, "important/keep.txt")),
+        "a longer line\n",
+      );
+    },
+  );
 
 test("renaming, moving and deleting a link touch only the link", async (t) => {
   const { root } = await fixture(t);
@@ -651,4 +1592,301 @@ test("one checkpoint cannot release another checkpoint's write hold", async () =
   assert.equal(vfs.readFileSync("/workspace/draft", "utf8"), "kept");
   await first.stream.cancel();
   await second.stream.cancel();
+});
+
+for (const operation of ["push", "pull"]) {
+  test(`a cancelled ${operation} over WebSocket RPC does not block the next sync`, async (t) => {
+    const { db } = await createNodeVirtualFileSystem();
+    const host = emptyComputer();
+    if (operation === "push") host.fs.writeFileSync("/draft", "kept");
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let first = true;
+    const pause = async () => {
+      if (!first) return;
+      first = false;
+      entered.resolve();
+      await release.promise;
+    };
+    const remote = createSyncServer(
+      db,
+      operation === "push" ? { afterApply: pause } : { beforeFetch: pause },
+    );
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    t.after(async () => {
+      release.resolve();
+      for (const socket of server.clients) socket.terminate();
+      await new Promise((resolve) => server.close(resolve));
+    });
+    server.on("connection", (socket) => acceptWebSocketSession(socket, remote));
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
+    t.after(() => socket.terminate());
+    await once(socket, "open");
+    const rpc = newWebSocketRpcSession(socket);
+    t.after(() => rpc[Symbol.dispose]());
+    const controller = new globalThis.AbortController();
+    const sync = operation === "push" ? pushOnce : pullOnce;
+    const pending = sync(host.db, rpc, "saving", { signal: controller.signal });
+    await entered.promise;
+    const reason = new Error("saving files timed out after 30s");
+    controller.abort(reason);
+    await assert.rejects(pending, (cause) => cause === reason);
+    await sync(host.db, rpc, "saving");
+    release.resolve();
+    assert.equal(first, false);
+    if (operation === "push") {
+      const restored = emptyComputer();
+      await pullOnce(restored.db, createSyncServer(db));
+      assert.equal(restored.fs.readFileSync("/draft", "utf8"), "kept");
+    }
+  });
+}
+
+for (const [driver, push, pull, makeHost, watermark] of [
+  ["daemon", pushOnce, pullOnce, emptyComputer, readWatermark],
+  [
+    "host",
+    vendor.pushOnce,
+    vendor.pullOnce,
+    emptyHostComputer,
+    vendor.readWatermark,
+  ],
+]) {
+  test(
+    `aborting the ${driver} push entry stream cannot overwrite newer guest files after a pull`,
+    { timeout: 30_000 },
+    async (t) => {
+      const { db, vfs } = await createNodeVirtualFileSystem();
+      const host = makeHost();
+      host.fs.writeFileSync("/draft", "OLD");
+      for (let i = 0; i < 12_000; i++)
+        host.fs.writeFileSync(`/file-${i}`, "OLD");
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const finished = Promise.withResolvers();
+      const remote = createSyncServer(db);
+      class DelayedPush extends RpcTarget {
+        async push(input) {
+          entered.resolve();
+          await release.promise;
+          try {
+            return await remote.push(input);
+          } finally {
+            finished.resolve();
+          }
+        }
+        fetchChanges(input) {
+          return remote.fetchChanges(input);
+        }
+        hasObjects(hashes) {
+          return remote.hasObjects(hashes);
+        }
+        fetchObjects(hashes) {
+          return remote.fetchObjects(hashes);
+        }
+        pushObjects(objects) {
+          return remote.pushObjects(objects);
+        }
+        watermarks() {
+          return remote.watermarks();
+        }
+        readEntry(path) {
+          return remote.readEntry(path);
+        }
+      }
+      const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+      t.after(async () => {
+        release.resolve();
+        for (const socket of server.clients) socket.terminate();
+        await new Promise((resolve) => server.close(resolve));
+      });
+      server.on("connection", (socket) =>
+        acceptWebSocketSession(socket, new DelayedPush()),
+      );
+      await once(server, "listening");
+      const socket = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
+      t.after(() => socket.terminate());
+      await once(socket, "open");
+      const rpc = newWebSocketRpcSession(socket);
+      t.after(() => rpc[Symbol.dispose]());
+      const controller = new globalThis.AbortController();
+      const pending = push(host.db, rpc, "saving", {
+        signal: controller.signal,
+      });
+      await entered.promise;
+      const reason = new Error("saving files timed out after 30s");
+      controller.abort(reason);
+      await assert.rejects(pending, (cause) => cause === reason);
+      assert.equal(watermark(host.db, "pushRev", "saving"), 0);
+      vfs.writeFileSync("/draft", "NEW");
+      await pull(host.db, rpc, "saving");
+      assert.equal(host.fs.readFileSync("/draft", "utf8"), "NEW");
+      release.resolve();
+      await finished.promise;
+      await pull(host.db, rpc, "saving");
+      assert.equal(
+        vfs.readFileSync("/draft", "utf8"),
+        "NEW",
+        "an abandoned push must not apply its old entry stream",
+      );
+      assert.equal(
+        host.fs.readFileSync("/draft", "utf8"),
+        "NEW",
+        "a later pull must not revert files to the abandoned push",
+      );
+      assert.equal(watermark(host.db, "pushRev", "saving"), 0);
+    },
+  );
+}
+
+/** Let the store grow by this much, as a disk with so little room does. */
+function leaveRoom(db, bytes) {
+  const pages = db.scalar("PRAGMA page_count");
+  const size = db.scalar("PRAGMA page_size");
+  db.run(`PRAGMA max_page_count = ${pages + Math.ceil(bytes / size)}`);
+}
+
+test(
+  "a large project stays out of memory, in a file nobody else can open",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root } = await fixture(t);
+    const side = await attach(t, root);
+    const before = process.memoryUsage.rss();
+    for (let i = 0; i < 200; i++)
+      side.vfs.writeFileSync(join(root, `f${i}`), randomBytes(1_048_576));
+    const used = process.memoryUsage.rss() - before;
+    assert.ok(used < 150 * 1_048_576, `${used} bytes for 200 MB of files`);
+    const open = spawnSync(
+      "find",
+      [`/proc/${process.pid}/fd`, "-lname", "*computerd-store-*"],
+      { encoding: "utf8" },
+    );
+    const stores = [];
+    for (const fd of open.stdout.split("\n").filter(Boolean)) {
+      const { mode, nlink, size } = await stat(fd);
+      if (size > 200 * 1_048_576)
+        stores.push([await readlink(fd), mode & 0o777, nlink]);
+    }
+    assert.equal(stores.length, 1);
+    const [[path, mode, names]] = stores;
+    assert.equal(names, 0, "no path leads to it, so it ends with the daemon");
+    assert.equal(mode, 0o600);
+    assert.equal(path.startsWith(root), false);
+  },
+);
+
+test("a full disk fails the save of what did not fit, and only that", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const { root } = await fixture(t);
+  const side = await attach(t, root);
+  const report = join(root, "important/report.bin");
+  await writeFile(report, "first version\n");
+  await side.pull();
+
+  leaveRoom(side.vfs.provider.db, 262_144);
+  await writeFile(report, randomBytes(4_194_304));
+  await writeFile(join(root, "important/keep.txt"), "kept again\n");
+  for (let save = 0; save < 2; save++)
+    assert.deepEqual((await side.pull()).unsavedFiles, {
+      paths: [report],
+      total: 1,
+      failed: 1,
+    });
+  assert.equal(side.fs.readFileSync(report, "utf8"), "first version\n");
+  assert.equal(
+    side.fs.readFileSync(join(root, "important/keep.txt"), "utf8"),
+    "kept again\n",
+  );
+
+  // Room again: the next save takes it.
+  leaveRoom(side.vfs.provider.db, 67_108_864);
+  assert.equal("unsavedFiles" in (await side.pull()), false);
+  assert.deepEqual(side.fs.readFileSync(report), await readFile(report));
+});
+
+test("a push that does not fit is refused whole, and names the cause", async (t) => {
+  const { root } = await fixture(t);
+  const side = await attach(t, root);
+  await side.pull();
+  leaveRoom(side.vfs.provider.db, 262_144);
+  side.fs.writeFileSync(
+    join(root, "important/keep.txt"),
+    "from the Computer\n",
+  );
+  side.fs.writeFileSync(join(root, "large.bin"), randomBytes(4_194_304));
+  await assert.rejects(side.push(), /database or disk is full/u);
+  await importantIsWhole(root);
+  assert.equal(existsSync(join(root, "large.bin")), false);
+
+  leaveRoom(side.vfs.provider.db, 67_108_864);
+  await side.push();
+  assert.equal(
+    await text(join(root, "important/keep.txt")),
+    "from the Computer\n",
+  );
+  assert.equal((await stat(join(root, "large.bin"))).size, 4_194_304);
+});
+
+/** A folder on a small disk of its own, for one program. */
+const onSmallDisk = (disk, program) =>
+  spawnSync(
+    "unshare",
+    [
+      "--user",
+      "--map-root-user",
+      "--mount",
+      "sh",
+      "-c",
+      'mount -t tmpfs -o size=24m small "$1" && shift && exec "$@"',
+      "sh",
+      disk,
+      ...program,
+    ],
+    { encoding: "utf8" },
+  );
+
+test(
+  "a push that a really full disk refuses leaves every file as it was",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root } = await fixture(t);
+    const run = onSmallDisk(root, [
+      process.execPath,
+      "--no-warnings",
+      fileURLToPath(new URL("full-disk.fixture.mjs", import.meta.url)),
+      fixturePath,
+      vendorPath,
+      root,
+    ]);
+    assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+    const results = JSON.parse(run.stdout);
+    const refused = results.filter((result) => "refused" in result);
+    assert.ok(refused.length > 0, "the disk must have refused some push");
+    for (const { refused: cause, untouched } of refused) {
+      assert.match(cause, /database or disk is full/u);
+      assert.equal(untouched, true);
+    }
+    for (const { arrived, integrity } of results)
+      assert.deepEqual([arrived, integrity], [true, "ok"]);
+  },
+);
+
+test("a file that is rewritten all day does not fill the disk", () => {
+  const db = openStore();
+  const fs = new SQLiteWorkspaceProvider(db);
+  const clear = clearOldVersions(db);
+  const stored = () => db.scalar("SELECT COUNT(*) FROM vfs_blobs");
+  const started = Date.now();
+  fs.writeFileSync("/bundle.js", randomBytes(1_048_576));
+  const one = stored();
+  for (let i = 0; i < 5; i++)
+    fs.writeFileSync("/bundle.js", randomBytes(1_048_576));
+  const latest = fs.readFileSync("/bundle.js");
+  clear(started);
+  assert.equal(stored(), one * 6, "a version that a save may be reading stays");
+  clear(started + 65 * 60_000);
+  assert.equal(stored(), one);
+  assert.deepEqual(fs.readFileSync("/bundle.js"), latest);
 });

@@ -1,3 +1,4 @@
+import { isWorkspaceError } from "../errors.js";
 import { mkdir } from "../fs/mkdir.js";
 import { readOnlyRootFor } from "../fs/mount-guard.js";
 import { resolveInode } from "../fs/resolve.js";
@@ -231,6 +232,19 @@ function applyDirectoryEntry(db: Database, entry: Extract<ChangeEntry, { kind: "
   });
 }
 
+// A path that is already gone is no error here. One that may not go, like the
+// parent of a read-only mount, stays, and the rest of the push goes on. A store
+// that failed ends the push: a full disk ended the whole transaction, and going
+// on would keep half of it.
+function removeEntry(db: Database, path: string): void {
+  try {
+    rm(db, path, { recursive: true, force: true });
+  } catch (error) {
+    if (!isWorkspaceError(error)) throw error;
+    console.error(`[sync] a path the other side deleted stays: ${error.code}`);
+  }
+}
+
 // Drive a ChangeEntry stream against `db`, batching writes so peak
 // memory stays bounded and a crash mid-apply leaves the DB in a
 // consistent state. Each batch runs inside a single transactionSync
@@ -290,11 +304,7 @@ export async function applyChanges(
       continue;
     }
     if (entry.kind === "delete") {
-      try {
-        rm(db, entry.path, { recursive: true, force: true });
-      } catch {
-        // Already gone is fine — idempotent apply.
-      }
+      removeEntry(db, entry.path);
       applied++;
       pathsInBatch++;
       if (pathsInBatch >= maxPaths) flush();
@@ -385,11 +395,7 @@ export function applyChangesSync(
       continue;
     }
     if (entry.kind === "delete") {
-      try {
-        rm(db, entry.path, { recursive: true, force: true });
-      } catch {
-        // Already gone is fine — idempotent apply.
-      }
+      removeEntry(db, entry.path);
       applied++;
       pathsInBatch++;
       if (pathsInBatch >= maxPaths) flush();

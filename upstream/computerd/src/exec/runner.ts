@@ -69,7 +69,10 @@ const DEFAULTS = {
 } as const;
 
 export interface RunnerInit extends RunnerOptions {
+  /** Where commands and their output are kept. */
   db: Database;
+  /** The files that a command's folder must be one of; `db` when it holds both. */
+  files?: Database;
   // Clear any orphaned exec rows from a previous computerd process.
   // Defaults true; tests can opt out.
   resetSchema?: boolean;
@@ -142,6 +145,7 @@ function signalTree(child: ChildProcess, signal: NodeJS.Signals): void {
 
 export class Runner {
   private readonly db: Database;
+  private readonly files: Database;
   private readonly opts: {
     cwd: string | undefined;
     env: Record<string, string> | undefined;
@@ -157,9 +161,11 @@ export class Runner {
   private readonly backups = new Set<NodeJS.Timeout>();
   private sweepTimer: NodeJS.Timeout | undefined;
   private disposed = false;
+  private endedAt = 0;
 
   constructor(init: RunnerInit) {
     this.db = init.db;
+    this.files = init.files ?? init.db;
     this.opts = {
       cwd: init.cwd,
       env: init.env,
@@ -193,7 +199,7 @@ export class Runner {
     // server.
     if (cwd !== undefined) {
       try {
-        stat(this.db, cwd);
+        stat(this.files, cwd);
       } catch (err) {
         return this.spawnFailed(id, err);
       }
@@ -290,6 +296,7 @@ export class Runner {
       if (!record.live) return;
       record.live = false;
       record.exitedAt = this.opts.now();
+      this.endedAt = performance.now();
       if (record.timeoutTimer !== undefined) {
         clearTimeout(record.timeoutTimer);
         record.timeoutTimer = undefined;
@@ -427,6 +434,13 @@ export class Runner {
     log?.dispose();
   }
 
+  /** When a command last ran here, by `performance.now()`: now, while one does. */
+  lastRanAt(): number {
+    for (const record of this.records.values())
+      if (record.live) return performance.now();
+    return this.endedAt;
+  }
+
   disposeAll(): void {
     this.disposed = true;
     for (const timer of this.backups) clearTimeout(timer);
@@ -548,6 +562,7 @@ export class Runner {
   }
 
   private disposeRecord(record: ExecRecord): void {
+    if (record.live) this.endedAt = performance.now();
     record.live = false;
     if (record.timeoutTimer !== undefined) {
       clearTimeout(record.timeoutTimer);

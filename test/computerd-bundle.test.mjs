@@ -1,4 +1,5 @@
 /* global fetch, setTimeout, clearTimeout */
+import { hangLimitMs } from "../../../tooling/repository/scripts/test-limits.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -37,7 +38,7 @@ test("the bundle runs under this Node in shim mode, with no native module", asyn
       let output = "";
       const timer = setTimeout(() => {
         reject(new Error(`computerd did not start: ${output}`));
-      }, 20_000);
+      }, hangLimitMs);
       const read = (chunk) => {
         output += String(chunk);
         const match = / listening on [^:]+:(\d+) .*backend=shim/u.exec(output);

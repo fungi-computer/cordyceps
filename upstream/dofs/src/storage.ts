@@ -25,8 +25,13 @@ export class Database {
           this.sql.exec(`RELEASE ${sp}`);
           return result;
         } catch (error) {
-          this.sql.exec(`ROLLBACK TO ${sp}`);
-          this.sql.exec(`RELEASE ${sp}`);
+          try {
+            this.sql.exec(`ROLLBACK TO ${sp}`);
+            this.sql.exec(`RELEASE ${sp}`);
+          } catch {
+            // A full disk ended the whole transaction, savepoints included.
+            throw error;
+          }
           throw error;
         } finally {
           this.#txDepth--;
