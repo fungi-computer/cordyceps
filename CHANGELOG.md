@@ -1,5 +1,13 @@
 # @fungi.computer/cordyceps
 
+## 0.5.7
+
+### Patch Changes
+
+- Changes since 0.5.6:
+
+  - fix(cordyceps): drop a release process note from the README
+
 ## 0.5.6
 
 ### Patch Changes

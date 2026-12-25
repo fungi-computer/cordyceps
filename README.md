@@ -181,8 +181,7 @@ Run `pnpm run build`, `pnpm run pack` and `pnpm run stranger` in this package.
 The maintained stranger proof installs only package tarballs into a fresh npm
 consumer, checks the exact shipped files, runs the public runtime fixture and
 compiles every JavaScript entrypoint with strict NodeNext and no library-check
-skip. This qualification does not publish npm releases or push a repository
-split.
+skip.
 
 A Restart checkpoint can request a held write barrier. The real FUSE data layer
 rejects new mutations, including writes through open handles, until its RPC
