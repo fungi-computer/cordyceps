@@ -39,6 +39,10 @@ function openIn(parent: string): Database {
     // Not SQLite's own temporary file: that one keeps finished writes in memory
     // and writes them out during a later read, which then fails on a full disk.
     const db = new Database(new SQLiteTestStorage(file));
+    // A file is stored chunk by chunk, so what is taken back of one that did not
+    // fit must be able to go back to the disk: only when asked, in small steps
+    // (dropStagedChunks). Set before the first table.
+    db.run("PRAGMA auto_vacuum = INCREMENTAL");
     // Undoing a write needs no second file, and nothing outlives the daemon.
     db.run("PRAGMA journal_mode = MEMORY");
     db.run("PRAGMA synchronous = OFF");

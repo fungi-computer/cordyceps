@@ -32,6 +32,11 @@ import { deleteWriteBuffer, getWriteBuffer } from "./fs/writeBuffer.js";
 import {
   createFileSync as createFileSyncImpl,
   flushPendingByPath,
+  flushWriteBuffersSync,
+  linkStagedChunksSync,
+  stageChunk,
+  dropStagedChunks,
+  type StagedChunk,
   flushPendingUnderNode,
   openWriteBufferForCreateSync as openWriteBufferForCreateSyncImpl,
   openWriteBufferSync as openWriteBufferSyncImpl,
@@ -417,6 +422,46 @@ export class SQLiteWorkspaceProvider {
         ? new TextEncoder().encode(data)
         : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     writeFileSyncImpl(this.db, path, bytes, { mode }, this.now);
+  }
+
+  // -- A file by its chunks (Botanical local change) -----------------
+  // The shim moves a file of any size one chunk at a time.
+
+  /** The chunks a file is made of now. Each one's bytes never change. */
+  fileChunksSync(path: string): { hash: Uint8Array; size: number }[] {
+    flushWriteBuffersSync(this.db, this.now);
+    const node = resolveInode(this.db, path);
+    if (node === null) {
+      throw createWorkspaceError("ENOENT", `no such file: ${path}`, path);
+    }
+    if (node.type !== "file") {
+      throw createWorkspaceError("EISDIR", `path is a directory: ${path}`, path);
+    }
+    return this.db.all<{ hash: Uint8Array; size: number }>(
+      "SELECT hash, size FROM vfs_chunks WHERE inode = ? ORDER BY idx",
+      node.inode,
+    );
+  }
+
+  chunkSync(hash: Uint8Array): Uint8Array {
+    const bytes = getBlobBytes(this.db, hash);
+    if (bytes === undefined) throw createWorkspaceError("EIO", "missing blob bytes");
+    return bytes;
+  }
+
+  stageChunkSync(bytes: Uint8Array): StagedChunk {
+    return stageChunk(this.db, bytes, this.now());
+  }
+
+  /** Remove those of these staged chunks that no file has. */
+  dropChunksSync(chunks: StagedChunk[]): void {
+    dropStagedChunks(this.db, chunks);
+  }
+
+  /** Make `path` the file of these staged chunks, in one transaction. */
+  linkChunksSync(path: string, chunks: { hash: Uint8Array; size: number }[]): void {
+    const { parts, path: canonical } = canonicalizePath(path);
+    linkStagedChunksSync(this.db, canonical, parts, chunks, {}, this.now());
   }
 
   writeFileRangesSync(

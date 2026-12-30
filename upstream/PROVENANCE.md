@@ -155,3 +155,19 @@
   runs when the disk is full. `gc`, which upstream never calls, clears old versions
   every ten minutes. A transaction that SQLite ended itself is not rolled back
   again: that error replaced "database or disk is full".
+- `computerd/src/shim/{shim,file-chunks}.ts`, `computerd/src/fuse/store.ts`,
+  `dofs/src/{provider,index}.ts` and `dofs/src/fs/writeFile.ts`: no file is
+  loaded whole. Upstream held up to three copies of a file in memory while it
+  saved it. Reads, compares, writes and the put-back of a failed write go one
+  512 KiB chunk at a time, through `fileChunksSync`, `chunkSync`,
+  `stageChunkSync`, `linkChunksSync` and `dropChunksSync`. What is stored and
+  reported stays as before: a read takes the size the file has when it is opened
+  (a file of size 0 is read to its end), keeps what is there when the file ends
+  early, and reads on also when the file is renamed or deleted. The 2 GiB limit
+  stays. Each piece is stored before the next is read, so reading a large file
+  takes longer than one whole read did.
+- The same files: chunks that no file took are removed at once, and their room
+  goes back to the disk through `auto_vacuum = INCREMENTAL` and steps of 256
+  pages. Never `FULL`: it moves pages inside the transaction that clears old
+  versions, and the journal is in memory.
+  `test/computerd-shim.test.mjs` covers both.

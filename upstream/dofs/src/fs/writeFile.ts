@@ -512,6 +512,45 @@ function insertFileNode(db: Database, mode: number, mtime: number): number {
   return row.inode;
 }
 
+// Botanical: one chunk into the store, for a caller that links a file's chunk
+// list itself and so never holds the file. No file has it until it is linked.
+export function stageChunk(db: Database, bytes: Uint8Array, now: number): StagedChunk {
+  const chunk = { hash: sha256(bytes), bytes, size: bytes.byteLength };
+  let added = false;
+  db.transactionSync(() => {
+    added = db.scalar<number>("SELECT COUNT(*) FROM vfs_blobs WHERE hash = ?", chunk.hash) === 0;
+    upsertChunkBlob(db, chunk, now);
+  });
+  return { hash: chunk.hash, size: chunk.size, added };
+}
+
+/** A chunk in the store, and whether staging it is what put it there. */
+export type StagedChunk = ChunkRef & { added: boolean };
+
+// Botanical: take back the staged chunks that no file has, as one write of the
+// whole file would have rolled them back. A full store must not stay full.
+export function dropStagedChunks(db: Database, chunks: StagedChunk[]): void {
+  const free = (): number => db.scalar<number>("PRAGMA freelist_count") ?? 0;
+  const before = free();
+  db.transactionSync(() => {
+    for (const { hash, added } of chunks)
+      if (added)
+        db.run(
+          "DELETE FROM vfs_blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM vfs_chunks WHERE hash = ?)",
+          hash,
+          hash,
+        );
+  });
+  // Give the disk the room back, as a rolled-back write would, in a store that
+  // can. Each step is its own transaction: the journal is in memory, and one
+  // large step would hold every page it moves. (`all` runs the pragma to its
+  // end; a single step frees one page.)
+  for (let left = free() - before; left > 0; left -= VACUUM_PAGES)
+    db.all(`PRAGMA incremental_vacuum(${Math.min(left, VACUUM_PAGES)})`);
+}
+
+const VACUUM_PAGES = 256;
+
 function upsertChunkBlob(db: Database, chunk: PreparedChunk, lastSeen: number): void {
   db.run(
     "INSERT INTO vfs_blobs (hash, size, last_seen) VALUES (?, ?, ?) ON CONFLICT(hash) DO UPDATE SET last_seen = excluded.last_seen",

@@ -352,11 +352,12 @@ test("a store that refuses a file fails the save, but keeps every other file", a
   await writeFile(join(root, "important/secret-name.db"), "more rows\n");
   await writeFile(join(root, "important/keep.txt"), "kept again\n");
   await writeFile(join(root, "node_modules/pkg/index.js"), "more code\n");
-  const write = side.vfs.writeFileSync.bind(side.vfs);
-  const refusing = t.mock.method(side.vfs, "writeFileSync", (path, ...rest) =>
+  const store = side.vfs.provider;
+  const link = store.linkChunksSync.bind(store);
+  const refusing = t.mock.method(store, "linkChunksSync", (path, ...rest) =>
     /secret-name|node_modules/u.test(path)
       ? outOfMemory()
-      : write(path, ...rest),
+      : link(path, ...rest),
   );
 
   const unsavedFiles = {
@@ -899,9 +900,10 @@ test("a file a program makes where the daemon puts a new one is kept", async (t)
   await side.pull();
   side.fs.writeFileSync(file, "from outside\n");
   const open = files.open;
-  t.mock.method(files, "open", async (path, ...rest) => {
-    if (path === file) await writeFile(file, "from a program\n");
-    return open(path, ...rest);
+  t.mock.method(files, "open", async (path, flags, ...rest) => {
+    if (path === file && flags & fs.constants.O_CREAT)
+      await writeFile(file, "from a program\n");
+    return open(path, flags, ...rest);
   });
   await side.push();
   assert.equal(await text(file), "from a program\n");
@@ -936,12 +938,12 @@ test(
   },
 );
 
-/** Every opened `path` gets this done to its handle first. */
+/** Every handle opened to write `path` gets this done to it first. */
 function onOpen(t, path, change) {
   const { open } = files;
-  t.mock.method(files, "open", async (opened, ...rest) => {
-    const handle = await open(opened, ...rest);
-    if (opened === path) change(handle);
+  t.mock.method(files, "open", async (opened, flags, ...rest) => {
+    const handle = await open(opened, flags, ...rest);
+    if (opened === path && flags & fs.constants.O_WRONLY) change(handle);
     return handle;
   });
 }
@@ -1740,6 +1742,13 @@ for (const [driver, push, pull, makeHost, watermark] of [
   );
 }
 
+// Not deepEqual for large files: to report a difference it compares two buffers
+// byte by byte in memory, and takes many gigabytes before it fails.
+function assertSameBytes(actual, expected) {
+  assert.equal(actual.byteLength, expected.byteLength);
+  assert.ok(Buffer.from(actual).equals(expected), "the bytes differ");
+}
+
 /** Let the store grow by this much, as a disk with so little room does. */
 function leaveRoom(db, bytes) {
   const pages = db.scalar("PRAGMA page_count");
@@ -1803,7 +1812,7 @@ test("a full disk fails the save of what did not fit, and only that", async (t) 
   // Room again: the next save takes it.
   leaveRoom(side.vfs.provider.db, 67_108_864);
   assert.equal("unsavedFiles" in (await side.pull()), false);
-  assert.deepEqual(side.fs.readFileSync(report), await readFile(report));
+  assertSameBytes(side.fs.readFileSync(report), await readFile(report));
 });
 
 test("a push that does not fit is refused whole, and names the cause", async (t) => {
@@ -1888,5 +1897,170 @@ test("a file that is rewritten all day does not fill the disk", () => {
   assert.equal(stored(), one * 6, "a version that a save may be reading stays");
   clear(started + 65 * 60_000);
   assert.equal(stored(), one);
-  assert.deepEqual(fs.readFileSync("/bundle.js"), latest);
+  assertSameBytes(fs.readFileSync("/bundle.js"), latest);
 });
+
+// --- files by their chunks ---------------------------------------------------
+
+/** The unsaved report of a last save, which also asks for open files. */
+const lastSave = async (side) =>
+  (await pullOnce(side.db, side.rpc, undefined, { flushOpenFiles: true }))
+    .unsavedFiles;
+
+/** Run `during` once, after the daemon's first read of `file`. */
+function duringRead(t, file, during) {
+  const open = files.open;
+  let waiting = true;
+  t.mock.method(files, "open", async (path, ...rest) => {
+    const handle = await open(path, ...rest);
+    if (path !== file) return handle;
+    const read = handle.read.bind(handle);
+    handle.read = async (...args) => {
+      const result = await read(...args);
+      if (waiting) {
+        waiting = false;
+        await during();
+      }
+      return result;
+    };
+    return handle;
+  });
+}
+
+for (const [how, during, kept] of [
+  ["is cut short", (file) => truncate(file, 700_000), 700_000],
+  ["is renamed", (file) => rename(file, `${file}.done`), 1_500_000],
+  ["is deleted", (file) => rm(file), 1_500_000],
+])
+  test(`a file that ${how} while it is read is saved as far as it was read`, async (t) => {
+    const { root } = await fixture(t);
+    const side = await attach(t, root);
+    await side.pull();
+    const file = join(root, "important/download.part");
+    const bytes = randomBytes(1_500_000);
+    await writeFile(file, bytes);
+    duringRead(t, file, () => during(file));
+    const { unsavedFiles } = await side.shim.reconcileNow();
+    assert.equal(unsavedFiles.total, 0);
+    assertSameBytes(side.vfs.readFileSync(file), bytes.subarray(0, kept));
+  });
+
+test("a file whose size reads 0 at the open is read to its end", async (t) => {
+  const { root } = await fixture(t);
+  const side = await attach(t, root);
+  await side.pull();
+  const file = join(root, "important/status");
+  const bytes = randomBytes(1_300_000);
+  await writeFile(file, bytes);
+  const open = files.open;
+  t.mock.method(files, "open", async (path, ...rest) => {
+    const handle = await open(path, ...rest);
+    if (path !== file) return handle;
+    const stat = handle.stat.bind(handle);
+    handle.stat = async () => Object.assign(await stat(), { size: 0 });
+    return handle;
+  });
+  const { unsavedFiles } = await side.shim.reconcileNow();
+  assert.equal(unsavedFiles.total, 0);
+  assertSameBytes(side.vfs.readFileSync(file), bytes);
+});
+
+test("a file that grew past the limit after the walk looked is reported", async (t) => {
+  const { root } = await fixture(t);
+  t.mock.method(console, "error", () => undefined);
+  const side = await attach(t, root);
+  await side.pull();
+  const file = join(root, "important/grown.raw");
+  await writeFile(file, "small at the look");
+  const open = files.open;
+  t.mock.method(files, "open", async (path, ...rest) => {
+    if (path === file) await truncate(file, 2 ** 31);
+    return open(path, ...rest);
+  });
+  assert.deepEqual(await lastSave(side), { paths: [file], total: 1 });
+  assert.equal(side.fs.existsSync(file), false);
+});
+
+test("a file that did not fit leaves its room to the files after it", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const { root } = await fixture(t);
+  const side = await attach(t, root);
+  await side.pull();
+  const { db } = side.vfs.provider;
+  const big = join(root, "important/a-download.bin");
+  const next = join(root, "important/b-next.bin");
+  const pages = db.scalar("PRAGMA page_count");
+  // Room for two chunks of the large file, not for all of it.
+  leaveRoom(db, 1_600_000);
+  await writeFile(big, randomBytes(4_194_304));
+  await writeFile(next, randomBytes(1_048_576));
+  assert.deepEqual(await lastSave(side), { paths: [big], total: 1, failed: 1 });
+  assertSameBytes(side.fs.readFileSync(next), await readFile(next));
+  // Nothing of the large file stays in the store.
+  const held = db.scalar("PRAGMA page_count") - pages;
+  assert.ok(held * db.scalar("PRAGMA page_size") < 1_400_000, `${held} pages`);
+});
+
+test("a file of several chunks is saved and restored byte for byte", async (t) => {
+  const { root } = await fixture(t);
+  const file = join(root, "important/photo.raw");
+  const bytes = randomBytes(1_300_000);
+  await writeFile(file, bytes);
+  const computer = await createNodeVirtualFileSystem();
+  const first = await mountShim({ vfs: computer.vfs, mountPoint: root });
+  await first.reconcileNow();
+  await first.unmount();
+  assertSameBytes(computer.vfs.readFileSync(file), bytes);
+  await rm(file);
+  const woken = await mountShim({ vfs: computer.vfs, mountPoint: root });
+  await woken.unmount();
+  assertSameBytes(await readFile(file), bytes);
+});
+
+test("saving and restoring a large file does not load it into memory", async (t) => {
+  const work = await mkdtemp(join(tmpdir(), "computerd-memory-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const fixtureFile = fileURLToPath(
+    new URL("memory-bound.fixture.mjs", import.meta.url),
+  );
+  const { status, stdout, stderr } = spawnSync(
+    process.execPath,
+    [fixtureFile, fixturePath, work, "384"],
+    { encoding: "utf8", timeout: 120_000 },
+  );
+  assert.equal(status, 0, stderr);
+  const { grownMiB, ...kept } = JSON.parse(stdout.trim().split("\n").at(-1));
+  assert.deepEqual(kept, {
+    sameContent: true,
+    changedContent: true,
+    restored: true,
+  });
+  // One copy of the file in memory would be 384 MiB.
+  assert.ok(grownMiB < 384, `memory rose ${grownMiB} MiB`);
+});
+
+test(
+  "a failed large save and clearing old versions stay out of memory",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const work = await mkdtemp(join(tmpdir(), "computerd-store-memory-"));
+    t.after(() => rm(work, { recursive: true, force: true }));
+    const fixtureFile = fileURLToPath(
+      new URL("store-memory.fixture.mjs", import.meta.url),
+    );
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [fixtureFile, fixturePath, work, "384"],
+      { encoding: "utf8", timeout: 120_000 },
+    );
+    assert.equal(status, 0, stderr);
+    const { failedMiB, clearedMiB, ...kept } = JSON.parse(
+      stdout.trim().split("\n").at(-1),
+    );
+    assert.deepEqual(kept, { failed: 1, roomReturned: true, oldCleared: true });
+    // Less than one copy of the 384 MiB file.
+    assert.ok(failedMiB < 256, `the failed save took ${failedMiB} MiB`);
+    // Clearing moves no page, so it holds next to nothing.
+    assert.ok(clearedMiB < 96, `clearing took ${clearedMiB} MiB`);
+  },
+);

@@ -1,5 +1,14 @@
 # @fungi.computer/cordyceps
 
+## 0.5.8
+
+### Patch Changes
+
+- Changes since 0.5.7:
+
+  - fix(computer): leave no unused chunks of a failed file in the guest store
+  - fix(computer): read and restore files in pieces, not whole
+
 ## 0.5.7
 
 ### Patch Changes

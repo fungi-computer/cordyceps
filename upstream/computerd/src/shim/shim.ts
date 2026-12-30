@@ -44,6 +44,10 @@
 // names are theirs, so no log line here carries a path or an error message that
 // quotes one.
 //
+// Chunked files (Botanical local change): upstream loaded a whole file, several
+// copies of one. Files are read, compared, written and restored one chunk at a
+// time (file-chunks.ts).
+//
 // Whole files only (Botanical local change): a full disk never leaves a cut-off
 // version for the next reconcile to take as an edit. A new file that does not
 // fit is removed again. A file that exists is written in place, so a program
@@ -52,14 +56,13 @@
 // remembered as `unwritten`, reported as `unplacedFiles` and tried again on the
 // next requested reconcile.
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { constants as fsConstants, type Dirent, lstatSync } from "node:fs";
 import {
   lstat as fsLstat,
   mkdir as fsMkdir,
   open as fsOpen,
   readdir as fsReaddir,
-  readFile as fsReadFile,
   readlink as fsReadlink,
   realpath as fsRealpath,
   rm as fsRm,
@@ -71,8 +74,23 @@ import {
 import { join, posix } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { UNSAVED_PATHS_MAX, type LeftBehind } from "@cloudflare/computer-rpc";
-import { DEFAULT_IGNORE, isIgnored } from "@cloudflare/dofs";
+import {
+  DEFAULT_IGNORE,
+  isIgnored,
+  type SQLiteWorkspaceProvider,
+} from "@cloudflare/dofs";
 import type { NodeVirtualFileSystem } from "../fuse/vfs.js";
+import {
+  type Chunk,
+  contentsOf,
+  digestOf,
+  diskHolds,
+  READ_NO_FOLLOW,
+  readFully,
+  type StagedChunk,
+  stageFile,
+  zeros,
+} from "./file-chunks.js";
 import { type FolderId, FolderWatch, FULL_CHECK_MS } from "./folder-watch.js";
 
 export interface ShimMount {
@@ -129,7 +147,7 @@ interface ShadowEntry {
   kind: "file" | "dir" | "link";
   size: number;
   mtimeMs: number;
-  // sha1 of the file content the last time we synced. Used to
+  // Digest of the file's chunks the last time we synced. Used to
   // detect "echo" events: when a disk→VFS write triggers the VFS
   // watcher, the watcher reads the VFS and sees content that
   // already matches the shadow. Skipping in that case prevents the
@@ -161,7 +179,10 @@ const CREATE_NEW =
   fsConstants.O_EXCL |
   fsConstants.O_NOFOLLOW;
 const OVERWRITE = fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW;
-const READ_NO_FOLLOW = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
+
+/** The store under the VFS, which also gives and takes a file by its chunks. */
+const storeOf = (vfs: NodeVirtualFileSystem): SQLiteWorkspaceProvider =>
+  vfs.provider as unknown as SQLiteWorkspaceProvider;
 
 export async function mountShim(options: MountShimOptions): Promise<ShimMount> {
   const { vfs, mountPoint } = options;
@@ -623,8 +644,11 @@ async function syncVfsPathToDisk(
     return;
   }
 
-  const bytes = Buffer.from(vfs.readFileSync(vfsPath) as Buffer);
-  const digest = hash(bytes);
+  const store = storeOf(vfs);
+  // Taken once: a push that replaces the file meanwhile cannot mix into it.
+  const chunks = store.fileChunksSync(vfsPath);
+  const digest = digestOf(chunks);
+  const size = chunks.reduce((total, chunk) => total + chunk.size, 0);
   // Echo guard: if the shadow already records this exact content,
   // the watcher event we're servicing was triggered by our own
   // disk→VFS write a moment ago. Don't touch disk — the user
@@ -638,17 +662,18 @@ async function syncVfsPathToDisk(
     // Content-equal short-circuit: if disk already matches, skip
     // the write to avoid bumping mtime and confusing the next
     // disk-poll tick.
-    const current = await readNoFollow(hostPath);
-    if (current === undefined || !buffersEqual(current, bytes))
-      await overwriteFile(hostPath, bytes, disk, current);
+    if (!(await diskHolds(hostPath, chunks)))
+      await overwriteFile(hostPath, store, chunks, size, disk);
   } else {
     await fsMkdir(posix.dirname(hostPath), { recursive: true });
-    await placeNewFile(hostPath, bytes, () => makeRoom(hostPath, disk, prev));
+    await placeNewFile(hostPath, contentsOf(store, chunks), () =>
+      makeRoom(hostPath, disk, prev),
+    );
   }
   const after = await fsLstat(hostPath);
   shadow.set(vfsPath, {
     kind: "file",
-    size: bytes.byteLength,
+    size,
     mtimeMs: after.mtimeMs,
     contentHash: digest,
   });
@@ -671,20 +696,23 @@ class PartWayError extends Error {
 const noRoom = new Set<unknown>(["ENOSPC", "EDQUOT", "EFBIG"]);
 
 /**
- * Write `bytes` over the file at `hostPath`, which held `old` when `disk` was
- * read. It stays the same file: programs that have it open, its other links,
- * owner, mode and attributes keep. The disk must show room first, so a full one
- * is found before the file is touched. When the write itself still fails, the
- * old bytes go back.
+ * Write `chunks` over the file at `hostPath`, which held what `disk` says. It
+ * stays the same file: programs that have it open, its other links, owner, mode
+ * and attributes keep. The disk must show room first, so a full one is found
+ * before the file is touched. When the write itself still fails, the old bytes
+ * go back: each chunk of them is put in the store before it is written over.
  */
 async function overwriteFile(
   hostPath: string,
-  bytes: Buffer,
+  store: SQLiteWorkspaceProvider,
+  chunks: Chunk[],
+  length: number,
   disk: Entry & { kind: "file" },
-  old: Buffer | undefined,
 ): Promise<void> {
   const file = await fsOpen(hostPath, OVERWRITE);
   let opened: FileId | undefined;
+  let old: FileHandle | undefined;
+  const kept: { position: number; chunk: StagedChunk }[] = [];
   try {
     const stat = await file.stat();
     opened = stat;
@@ -692,20 +720,40 @@ async function overwriteFile(
     // Room the file already has is reused; holes in it are not room.
     await proveRoom(
       posix.dirname(hostPath),
-      bytes.byteLength - Math.min(size, blocks * 512),
+      length - Math.min(size, blocks * 512),
     );
+    old = await openToRead(hostPath);
     const now = await file.stat();
     if (now.size !== disk.size || now.mtimeMs !== disk.mtimeMs)
       throw new ChangedMeanwhileError();
     try {
       // The new end first: a failure there leaves every old byte in place.
-      await writeAt(file, bytes.subarray(size), size);
-      await writeAt(file, bytes.subarray(0, size), 0);
-      await file.truncate(bytes.byteLength);
+      let position = 0;
+      for (const bytes of contentsOf(store, chunks)) {
+        const from = Math.max(0, size - position);
+        if (from < bytes.byteLength)
+          await writeAt(file, bytes.subarray(from), position + from);
+        position += bytes.byteLength;
+      }
+      position = 0;
+      for (const bytes of contentsOf(store, chunks)) {
+        if (position >= size) break;
+        const over = bytes.subarray(0, size - position);
+        if (old !== undefined) {
+          const before = Buffer.alloc(over.byteLength);
+          if ((await readFully(old, before, position)) < before.byteLength)
+            throw new ChangedMeanwhileError();
+          kept.push({ position, chunk: store.stageChunkSync(before) });
+        }
+        await writeAt(file, over, position);
+        position += bytes.byteLength;
+      }
+      await file.truncate(length);
     } catch (error) {
       try {
         await file.truncate(size);
-        if (old !== undefined) await writeAt(file, old.subarray(0, size), 0);
+        for (const { position, chunk } of kept)
+          await writeAt(file, store.chunkSync(chunk.hash), position);
       } catch (failure) {
         // Parts of both versions stay on disk. They are no edit either.
         console.error(`[shim] failed to put a file back: ${errorCode(failure)}`);
@@ -719,6 +767,10 @@ async function overwriteFile(
   } catch (error) {
     await file.close().catch(() => undefined);
     throw error;
+  } finally {
+    await old?.close();
+    // The old bytes were only kept to be put back.
+    store.dropChunksSync(kept.map(({ chunk }) => chunk));
   }
   try {
     await file.close();
@@ -729,9 +781,18 @@ async function overwriteFile(
   }
 }
 
+/** A file that may be written but not read is written without its old bytes kept. */
+async function openToRead(hostPath: string): Promise<FileHandle | undefined> {
+  try {
+    return await fsOpen(hostPath, READ_NO_FOLLOW);
+  } catch {
+    return undefined;
+  }
+}
+
 async function writeAt(
   file: FileHandle,
-  bytes: Buffer,
+  bytes: Uint8Array,
   position: number,
 ): Promise<void> {
   for (let done = 0; done < bytes.byteLength; ) {
@@ -750,7 +811,7 @@ async function proveRoom(folder: string, size: number): Promise<void> {
   if (size <= 0) return;
   const partial = partialPath(folder);
   try {
-    await fsWriteFile(partial, Buffer.alloc(size), {
+    await fsWriteFile(partial, zeros(size), {
       flag: CREATE_NEW,
       mode: 0o600,
     });
@@ -768,7 +829,7 @@ async function proveRoom(folder: string, size: number): Promise<void> {
  */
 async function placeNewFile(
   hostPath: string,
-  bytes: Buffer,
+  bytes: Iterable<Uint8Array>,
   makeWay: () => Promise<void>,
 ): Promise<void> {
   await makeWay();
@@ -913,9 +974,10 @@ function covered(
     return other.kind === "link" && other.target === entry.target;
   if (entry.kind === "file") {
     if (other.kind !== "file" || other.size !== entry.size) return false;
-    return buffersEqual(
-      Buffer.from(vfs.readFileSync(copy) as Buffer),
-      Buffer.from(vfs.readFileSync(real) as Buffer),
+    const store = storeOf(vfs);
+    return (
+      digestOf(store.fileChunksSync(copy)) ===
+      digestOf(store.fileChunksSync(real))
     );
   }
   if (other.kind !== "dir") return false;
@@ -1085,34 +1147,39 @@ async function reconcileEntry(
   ) {
     return true;
   }
-  let bytes: Buffer;
+  const store = storeOf(vfs);
+  let chunks: StagedChunk[];
   try {
-    // Node reads at most 2 GiB in one call and refuses a larger file.
-    bytes = await fsReadFile(hostPath, { flag: READ_NO_FOLLOW });
+    chunks = await stageFile(store, hostPath);
   } catch (error) {
     // Deleted since the walk listed it: there is nothing left to save.
     if (isGone(error)) return true;
     if (unreadable.has(codeOf(error))) throw new UnreadableFileError();
     throw error;
   }
-  if (!vfsMakeRoom(vfs, mount.path, vfsPath, "file", prev)) return false;
-  // Content-equal short-circuit: if the VFS already holds the same
-  // bytes (e.g. an editor save that wrote identical content)
-  // refresh the shadow without re-writing the VFS, which would
-  // otherwise bump vfs_meta.rev and echo back over the watch loop.
-  const current = vfsEntryAt(vfs, vfsPath);
-  const vfsBytes =
-    current?.kind === "file" ? safeVfsRead(vfs, vfsPath) : undefined;
-  if (vfsBytes === undefined || !buffersEqual(vfsBytes, bytes)) {
-    vfs.writeFileSync(vfsPath, bytes);
+  try {
+    if (!vfsMakeRoom(vfs, mount.path, vfsPath, "file", prev)) return false;
+    // Content-equal short-circuit: if the VFS already holds the same
+    // bytes (e.g. an editor save that wrote identical content)
+    // refresh the shadow without re-writing the VFS, which would
+    // otherwise bump vfs_meta.rev and echo back over the watch loop.
+    const digest = digestOf(chunks);
+    if (
+      vfsEntryAt(vfs, vfsPath)?.kind !== "file" ||
+      digestOf(store.fileChunksSync(vfsPath)) !== digest
+    )
+      store.linkChunksSync(vfsPath, chunks);
+    shadow.set(vfsPath, {
+      kind: "file",
+      size: disk.size,
+      mtimeMs: disk.mtimeMs,
+      contentHash: digest,
+    });
+    return true;
+  } finally {
+    // What no file took goes again.
+    store.dropChunksSync(chunks);
   }
-  shadow.set(vfsPath, {
-    kind: "file",
-    size: disk.size,
-    mtimeMs: disk.mtimeMs,
-    contentHash: hash(bytes),
-  });
-  return true;
 }
 
 /**
@@ -1337,36 +1404,4 @@ function deleteSubtreeFromShadow(shadow: Shadow, vfsPath: string): void {
   for (const key of [...shadow.keys()]) {
     if (key === vfsPath || key.startsWith(prefix)) shadow.delete(key);
   }
-}
-
-function safeVfsRead(
-  vfs: NodeVirtualFileSystem,
-  path: string,
-): Buffer | undefined {
-  try {
-    return Buffer.from(vfs.readFileSync(path) as Buffer);
-  } catch {
-    return undefined;
-  }
-}
-
-async function readNoFollow(hostPath: string): Promise<Buffer | undefined> {
-  try {
-    return await fsReadFile(hostPath, { flag: READ_NO_FOLLOW });
-  } catch {
-    return undefined;
-  }
-}
-
-function buffersEqual(a: Buffer, b: Buffer): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  // For small files just compare directly; for large ones hashing
-  // avoids touching every byte twice (once for compare, once for
-  // write). Threshold is conservative.
-  if (a.byteLength < 64 * 1024) return a.equals(b);
-  return hash(a) === hash(b);
-}
-
-function hash(buf: Buffer): string {
-  return createHash("sha1").update(buf).digest("hex");
 }
