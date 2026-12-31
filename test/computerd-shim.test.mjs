@@ -266,7 +266,7 @@ async function attach(t, root, computer = emptyComputer(), options = {}) {
   // Every save here is one while no command runs, as the daemon asks for it.
   const rpc = createSyncServer(db, {
     beforeApply: async () => {
-      await shim.reconcileNow({ commandRanAt: 0 });
+      await shim.reconcileNow({ commandRanAt: 0, deferOutgoing: true });
     },
     afterApply: () => shim.flush(),
     beforeFetch: ({ last }) =>
@@ -1407,7 +1407,8 @@ test(
       "execFile",
       (command, args, options, callback) => {
         assert.equal(command, "sync");
-        assert.deepEqual(args, ["-f", "--", root]);
+        assert.deepEqual(args.slice(0, 2), ["-f", "--"]);
+        assert.equal(fs.statSync(args[2]).dev, fs.statSync(root).dev);
         callback(
           Object.assign(new Error("writeback refused"), { code: "EIO" }),
         );
@@ -2683,3 +2684,311 @@ test(
     assert.ok(clearedMiB < 96, `clearing took ${clearedMiB} MiB`);
   },
 );
+
+test("initial restore leaves unasked disk work until its first peer flush", async (t) => {
+  const { root } = await fixture(t);
+  const checks = countChecks(t, root);
+  let fences = 0;
+  const execute = childProcess.execFile;
+  t.mock.method(
+    childProcess,
+    "execFile",
+    (command, args, options, callback) => {
+      assert.equal(command, "sync");
+      assert.deepEqual(args.slice(0, 2), ["-f", "--"]);
+      fences++;
+      return execute("sync", ["-f", "--", root], options, callback);
+    },
+  );
+  const side = await attach(t, root, emptyComputer(), {
+    initialRestore: true,
+    pollIntervalMs: 5,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(fences, 0, "no syncfs before the first peer flush");
+  assert.equal(
+    checks(),
+    0,
+    "no walk or filesystem fence while the first restore waits",
+  );
+  side.vfs.writeFileSync(join(root, "restored"), "from the store\n");
+  await side.shim.flush();
+  assert.equal(await text(join(root, "restored")), "from the store\n");
+});
+
+test("an incoming batch does not read back the unchanged file its predecessor placed", async (t) => {
+  const { root } = await fixture(t);
+  const side = await attach(t, root, emptyComputer(), { initialRestore: true });
+  const file = join(root, "restored");
+  side.vfs.writeFileSync(file, Buffer.alloc(1024 * 1024, 37));
+  await side.shim.flush();
+  const open = files.open;
+  let bytes = 0;
+  t.mock.method(files, "open", async (path, ...args) => {
+    const handle = await open(path, ...args);
+    if (path === file) {
+      const read = handle.read;
+      handle.read = async (...rest) => {
+        const result = await read.apply(handle, rest);
+        bytes += result.bytesRead;
+        return result;
+      };
+    }
+    return handle;
+  });
+  await side.shim.reconcileNow({ commandRanAt: 0, deferOutgoing: true });
+  assert.equal(
+    bytes,
+    0,
+    "incoming work does not pay for its predecessor's read-back",
+  );
+  await side.shim.reconcileNow();
+  assert.equal(
+    bytes,
+    1024 * 1024,
+    "a requested final save still verifies uncertain bytes",
+  );
+});
+
+test("outgoing verification does not hold a later incoming file behind its read", async (t) => {
+  const { root } = await fixture(t);
+  const side = await attach(t, root, emptyComputer(), { initialRestore: true });
+  const file = join(root, "restored");
+  side.vfs.writeFileSync(file, Buffer.alloc(1024 * 1024, 37));
+  await side.shim.flush();
+  const open = files.open;
+  let started = false;
+  let release;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  t.mock.method(files, "open", async (path, ...args) => {
+    const handle = await open(path, ...args);
+    if (path === file) {
+      const read = handle.read;
+      handle.read = async (...rest) => {
+        started = true;
+        await held;
+        return await read.apply(handle, rest);
+      };
+    }
+    return handle;
+  });
+  const actualNow = Date.now;
+  t.mock.method(Date, "now", () => actualNow() + 3000);
+  try {
+    await until("the outgoing verification to start", () => started);
+    side.vfs.writeFileSync(join(root, "later"), "next incoming file\n");
+    let placed = false;
+    const incoming = side.shim.flush().then(() => {
+      placed = true;
+    });
+    await until("incoming placement while the old read is held", () => placed);
+    assert.equal(await text(join(root, "later")), "next incoming file\n");
+    await incoming;
+  } finally {
+    release();
+  }
+});
+
+test("a first-second program rewrite of restored bytes is saved even with the whole stamp unchanged", async (t) => {
+  const { root } = await fixture(t);
+  const side = await attach(t, root, emptyComputer(), { initialRestore: true });
+  const path = join(root, "restored");
+  side.vfs.writeFileSync(path, "from store\n");
+  await side.shim.flush();
+  const look = fs.lstatSync;
+  const stamp = look(path, { bigint: true });
+  const asyncLook = files.lstat;
+  t.mock.method(fs, "lstatSync", (file, ...rest) =>
+    file === path ? stamp : look(file, ...rest),
+  );
+  t.mock.method(files, "lstat", (file, ...rest) =>
+    file === path ? Promise.resolve(stamp) : asyncLook(file, ...rest),
+  );
+  await writeFile(path, "a program!\n");
+  const actualNow = Date.now;
+  t.mock.method(Date, "now", () => actualNow() + 1000);
+  await side.shim.reconcileNow();
+  assert.equal(side.vfs.readFileSync(path, "utf8"), "a program!\n");
+});
+
+test("one unreadable outgoing file does not retry or hold every later verification", async (t) => {
+  const { root } = await fixture(t);
+  const side = await attach(t, root, emptyComputer(), { initialRestore: true });
+  const bad = join(root, "a-unreadable"),
+    good = join(root, "z-good");
+  side.vfs.writeFileSync(bad, "bad\n");
+  await side.shim.flush();
+  side.vfs.writeFileSync(good, "good\n");
+  await side.shim.flush();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const look = files.lstat;
+  let failures = 0;
+  t.mock.method(files, "lstat", (path, ...args) => {
+    if (path === bad) {
+      failures++;
+      return Promise.reject(
+        Object.assign(new Error("unreadable"), { code: "EACCES" }),
+      );
+    }
+    return look(path, ...args);
+  });
+  const open = files.open;
+  let goodBytes = 0;
+  t.mock.method(files, "open", async (path, ...args) => {
+    const handle = await open(path, ...args);
+    if (path === good) {
+      const read = handle.read;
+      handle.read = async (...rest) => {
+        const result = await read.apply(handle, rest);
+        goodBytes += result.bytesRead;
+        return result;
+      };
+    }
+    return handle;
+  });
+  const actualNow = Date.now;
+  t.mock.method(Date, "now", () => actualNow() + 3000);
+  await until(
+    "the later readable outgoing file to be verified",
+    () => goodBytes === 5,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(
+    failures,
+    1,
+    "the failed entry is uncertain, not retried at 4 Hz",
+  );
+  assert.equal(goodBytes, 5);
+});
+
+test("an empty Computer with no push proves reports at its first save", async (t) => {
+  const { root } = await fixture(t);
+  await rm(root, { recursive: true });
+  await mkdir(root);
+  const checks = countChecks(t, root);
+  const side = await attach(t, root, emptyComputer(), { initialRestore: true });
+  await side.pull();
+  const before = checks();
+  assert.ok(before > 0);
+  await side.pull();
+  assert.equal(
+    checks(),
+    before,
+    "the second save does not walk the empty tree",
+  );
+});
+
+test("a first flush with an unplaced file still ends initial restore", async (t) => {
+  const { root } = await fixture(t);
+  const file = join(root, "unplaced");
+  await writeFile(file, "previous\n");
+  const checks = countChecks(t, root);
+  const side = await attach(t, root, emptyComputer(), {
+    initialRestore: true,
+    pollIntervalMs: 20,
+  });
+  side.vfs.writeFileSync(file, "incoming\n");
+  const open = files.open;
+  t.mock.method(files, "open", (path, flags, ...rest) => {
+    if (path === file && flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR))
+      return Promise.reject(
+        Object.assign(new Error("full"), { code: "ENOSPC" }),
+      );
+    return open(path, flags, ...rest);
+  });
+  await assert.rejects(side.shim.flush(), /full/u);
+  const before = checks();
+  await until(
+    "disk checking to resume after the failed initial flush",
+    () => checks() > before,
+  );
+  assert.equal((await side.shim.reconcileNow()).unplacedFiles.total, 1);
+});
+
+test("outgoing verification uses asynchronous metadata on another device", async (t) => {
+  const { root } = await fixture(t);
+  const file = join(root, "mounted-file");
+  const look = files.lstat;
+  t.mock.method(files, "lstat", async (path, ...args) => {
+    const value = await look(path, ...args);
+    if (path === file && args[0]?.bigint === true) value.dev += 1n;
+    return value;
+  });
+  const side = await attach(t, root, emptyComputer(), { initialRestore: true });
+  side.vfs.writeFileSync(file, "mounted\n");
+  await side.shim.flush();
+  const syncLook = fs.lstatSync;
+  let syncCalls = 0,
+    bytes = 0;
+  t.mock.method(fs, "lstatSync", (path, ...args) => {
+    if (path === file) {
+      syncCalls++;
+      throw Object.assign(new Error("a mounted device must not block Node"), {
+        code: "EIO",
+      });
+    }
+    return syncLook(path, ...args);
+  });
+  const open = files.open;
+  t.mock.method(files, "open", async (path, ...args) => {
+    const handle = await open(path, ...args);
+    if (path === file) {
+      const read = handle.read;
+      handle.read = async (...rest) => {
+        const result = await read.apply(handle, rest);
+        bytes += result.bytesRead;
+        return result;
+      };
+    }
+    return handle;
+  });
+  const actualNow = Date.now;
+  t.mock.method(Date, "now", () => actualNow() + 3000);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(syncCalls, 0, "neither verifier stat may block the event loop");
+  await until(
+    "the mounted outgoing content to be verified asynchronously",
+    () => bytes === 8,
+  );
+});
+
+test("a fetch before restore batches does not make outgoing bytes read back", async (t) => {
+  const { root } = await fixture(t);
+  await rm(root, { recursive: true });
+  await mkdir(root);
+  const side = await attach(t, root, emptyComputer(), {
+    initialRestore: true,
+    pollIntervalMs: 5,
+  });
+  await side.pull();
+  const open = files.open;
+  let bytes = 0;
+  t.mock.method(files, "open", async (path, ...args) => {
+    const handle = await open(path, ...args);
+    if (String(path).startsWith(root + "/restored-")) {
+      const read = handle.read;
+      handle.read = async (...rest) => {
+        const result = await read.apply(handle, rest);
+        bytes += result.bytesRead;
+        return result;
+      };
+    }
+    return handle;
+  });
+  side.fs.mkdirSync(root, { recursive: true });
+  for (let batch = 0; batch < 4; batch++) {
+    side.fs.writeFileSync(
+      join(root, "restored-" + batch),
+      Buffer.alloc(1048576, 37),
+    );
+    await side.push();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(
+    bytes,
+    0,
+    "an early fetch does not re-enable content walks over our writes",
+  );
+});

@@ -25,6 +25,15 @@ async function writeBackFilesystem(path: string): Promise<void> {
 /** One fence per device in a walk, including mounted filesystems below root. */
 export class WritebackPass {
   readonly #at = new Map<bigint, number>();
+  #failure: unknown;
+  constructor(
+    private readonly beforeWalkMs?: number,
+    private readonly root?: { path: string; device: bigint },
+  ) {}
+
+  assertSucceeded(): void {
+    if (this.#failure !== undefined) throw this.#failure;
+  }
 
   at(device: bigint): number | undefined {
     return this.#at.get(device);
@@ -32,8 +41,13 @@ export class WritebackPass {
 
   async fence(path: string, device: bigint): Promise<void> {
     if (this.#at.has(device)) return;
-    const at = Date.now();
-    await writeBackFilesystem(path);
+    const at = this.beforeWalkMs ?? Date.now();
+    try {
+      await writeBackFilesystem(this.root?.device === device ? this.root.path : path);
+    } catch (error) {
+      this.#failure = error;
+      throw error;
+    }
     this.#at.set(device, at);
   }
 }

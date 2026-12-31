@@ -509,6 +509,7 @@ async function main(): Promise<void> {
       shim = await mountShim({
         vfs,
         mountPoint,
+        initialRestore: upstreamClient === undefined,
         // Its own sync loop reads the VFS; every other peer asks first.
         ...(upstreamClient ? { pollIntervalMs: 250 } : {}),
       });
@@ -579,7 +580,7 @@ async function main(): Promise<void> {
     ...(shim
       ? {
           beforeApply: async () => {
-            await shim.reconcileNow({ commandRanAt: runner.lastRanAt() });
+            await shim.reconcileNow({ commandRanAt: runner.lastRanAt(), deferOutgoing: true });
           },
           afterApply: () => shim.flush(),
           beforeFetch: ({ last }) =>

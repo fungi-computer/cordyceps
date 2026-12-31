@@ -1,5 +1,16 @@
 # @fungi.computer/cordyceps
 
+## 0.6.2
+
+### Patch Changes
+
+- Changes since 0.6.1:
+
+  - fix(computer): finish empty restore inside the daemon
+  - fix(computer): keep restore verification off the incoming queue
+
+- @fungi.computer/computer-contract@0.8.2
+
 ## 0.6.1
 
 ### Patch Changes
