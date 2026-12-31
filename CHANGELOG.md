@@ -1,5 +1,12 @@
 # @fungi.computer/cordyceps
 
+## 0.6.4
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/computer-contract@0.8.4
+
 ## 0.6.3
 
 ### Patch Changes
