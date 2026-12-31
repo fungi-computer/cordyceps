@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { copyFile, cp, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import process from "node:process";
-import { bwrapPin, seccompPin } from "./pin.mjs";
+import { bwrapPin, seccompPin, libseccompPin } from "./pin.mjs";
 
 const [platform, output, upstream] = process.argv.slice(2);
 if (!platform || !output || !upstream)
@@ -24,6 +24,13 @@ const workspaceSeccompSha256 = createHash("sha256")
 await writeFile(
   resolve(output, "fungi-seccomp-workspace.bpf.sha256"),
   `${workspaceSeccompSha256}\n`,
+);
+const namespacesSeccompSha256 = createHash("sha256")
+  .update(await readFile(resolve(output, "fungi-seccomp-namespaces.bpf")))
+  .digest("hex");
+await writeFile(
+  resolve(output, "fungi-seccomp-namespaces.bpf.sha256"),
+  namespacesSeccompSha256 + "\n",
 );
 await copyFile(
   "/source/vendor/LICENSE.sandbox-runtime",
@@ -47,8 +54,11 @@ await writeFile(
       sha256,
       seccomp: {
         generator: seccompPin,
+        namespaceBuildLibrary:
+          platform === "linux-arm64" ? libseccompPin : "builder-libseccomp",
         readOnlySha256: seccompSha256,
         workspaceSha256: workspaceSeccompSha256,
+        namespacesSha256: namespacesSeccompSha256,
       },
       packages: [
         {

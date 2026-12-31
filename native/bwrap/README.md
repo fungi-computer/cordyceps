@@ -1,5 +1,26 @@
 # Linux bubblewrap payload preparation
 
+## ARM64 namespace-filter generation
+
+The build-only libseccomp **2.6.1** release asset and SHA-256 are pinned in
+`pin.mjs`, acquired through the same verified host-cache convention as
+bubblewrap, and checked again inside Docker. Its syscall database names
+`open_tree_attr` as **467** for x86_64 and aarch64. Jammy's 2.5.3 cannot
+cross-translate that unnamed call: the generator's native-only numeric fallback
+is intentionally unchanged.
+
+Only the ARM64 **namespace** filter uses the new, statically linked generator.
+Unix/workspace filters on both targets and the x64 namespace filter retain the
+original generator, avoiding incidental byte changes. The final payload contains
+neither libseccomp nor its generator, resolver, disassembler or simulator.
+`bwrap-build.json` records the namespace-generator library's source identity.
+
+Every build checks the emitted BPF with libseccomp's maintained resolver and
+simulator, and prints its namespace-filter disassembly. All listed namespace
+calls, individual/combined flag restrictions, clone3's ENOSYS fallback, allowed
+ordinary clone/unshare, socket-domain rules and io_uring rules must match. This
+is cross-architecture filter verification, not execution on an ARM kernel.
+
 This is source/build preparation, **not a qualified binary or Safe admission**.
 Local continues to refuse Safe. No native build or isolation run was performed
 for this preparation.

@@ -15,7 +15,7 @@ import { Buffer } from "node:buffer";
 import { fileURLToPath, URL } from "node:url";
 import process from "node:process";
 import { parseArgs } from "node:util";
-import { bwrapPin, seccompPin } from "./pin.mjs";
+import { bwrapPin, seccompPin, libseccompPin } from "./pin.mjs";
 
 const { values } = parseArgs({
   options: {
@@ -36,35 +36,44 @@ const source = fileURLToPath(new URL("./", import.meta.url));
 // mid-release, and GitHub's release downloads sometimes answer 503 for hours.
 // The bytes are verified against the pin before they are kept or used.
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const cacheRoot = join(
-  process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"),
-  "fungi/bwrap",
-  bwrapPin.sourceSha256,
-);
-const tarball = join(cacheRoot, "source.tar.xz");
-if (
-  !existsSync(tarball) ||
-  sha256(readFileSync(tarball)) !== bwrapPin.sourceSha256
-) {
-  let bytes;
-  for (let attempt = 1; ; attempt++) {
-    const response = await globalThis.fetch(bwrapPin.sourceUrl);
-    if (response.ok) {
-      bytes = Buffer.from(await response.arrayBuffer());
-      break;
+async function sourceCache(pin, family, filename) {
+  const cacheRoot = join(
+    process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"),
+    `fungi/${family}`,
+    pin.sourceSha256,
+  );
+  const tarball = join(cacheRoot, filename);
+  if (
+    !existsSync(tarball) ||
+    sha256(readFileSync(tarball)) !== pin.sourceSha256
+  ) {
+    let bytes;
+    for (let attempt = 1; ; attempt++) {
+      const response = await globalThis.fetch(pin.sourceUrl);
+      if (response.ok) {
+        bytes = Buffer.from(await response.arrayBuffer());
+        break;
+      }
+      if (attempt === 5)
+        throw new Error(
+          `${family} source download failed: ${response.status} ${pin.sourceUrl}`,
+        );
+      await delay(3000 * attempt);
     }
-    if (attempt === 5)
-      throw new Error(
-        `bubblewrap source download failed: ${response.status} ${bwrapPin.sourceUrl}`,
-      );
-    await delay(3000 * attempt);
+    if (sha256(bytes) !== pin.sourceSha256)
+      throw new Error(`${family} source does not match its pinned SHA-256`);
+    mkdirSync(cacheRoot, { recursive: true });
+    writeFileSync(`${tarball}.partial`, bytes);
+    renameSync(`${tarball}.partial`, tarball);
   }
-  if (sha256(bytes) !== bwrapPin.sourceSha256)
-    throw new Error("bubblewrap source does not match its pinned SHA-256");
-  mkdirSync(cacheRoot, { recursive: true });
-  writeFileSync(`${tarball}.partial`, bytes);
-  renameSync(`${tarball}.partial`, tarball);
+  return cacheRoot;
 }
+const cacheRoot = await sourceCache(bwrapPin, "bwrap", "source.tar.xz");
+const seccompCache = await sourceCache(
+  libseccompPin,
+  "libseccomp",
+  "source.tar.gz",
+);
 // Like the retained patch builder: BuildKit owns the build/export lifetime.
 // No host package installation, persistent container, verification cache or
 // implicit build is introduced into Local's command path.
@@ -79,6 +88,10 @@ const result = spawnSync(
     `TARGET=${values.target}`,
     "--build-context",
     `upstream=${cacheRoot}`,
+    "--build-context",
+    `seccomp-upstream=${seccompCache}`,
+    "--build-arg",
+    `LIBSECCOMP_SOURCE_SHA256=${libseccompPin.sourceSha256}`,
     "--build-arg",
     `SOURCE_SHA256=${bwrapPin.sourceSha256}`,
     "--build-arg",

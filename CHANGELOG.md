@@ -1,5 +1,24 @@
 # @fungi.computer/cordyceps
 
+## 0.6.0
+
+### Minor Changes
+
+- Changes since 0.5.8:
+
+  - fix(cordyceps): cross-generate ARM namespace filter with pinned libseccomp
+  - fix(repository): align guest-room gate declarations and fixtures
+  - fix(computer): report guest failures through typed outcomes
+  - feat(computer): start the guest supervisor through real init
+  - fix(computer): withdraw the door when its supervisor ends
+  - fix(computer): stack namespace walls and deny shared keys
+  - feat(computer): checkpoint the red root supervisor
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/computer-contract@0.8.0
+
 ## 0.5.8
 
 ### Patch Changes

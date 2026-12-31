@@ -24,11 +24,12 @@
     "package/native/bwrap/vendor/LICENSE.sandbox-runtime",
     "package/native/bwrap/vendor/README.md",
     "package/native/bwrap/vendor/seccomp-unix-block.c",
+    "package/native/bwrap/verify-filters.mjs",
     "package/package.json",
     "package/upstream/LICENSE",
     "package/upstream/PROVENANCE.md"
   ],
-  "localDependencies": [],
+  "localDependencies": ["../cairn", "../computer-contract"],
   "runtimeFixture": "test/stranger/runtime.mjs",
   "typechecks": [
     {

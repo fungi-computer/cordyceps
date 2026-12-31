@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { enterComputerdRuntimePhase } from "../../../../src/runtime-phase.mjs";
+import { serveConversationUser } from "../../../../src/conversation-user.mjs";
 import { mkdir } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
@@ -179,6 +180,11 @@ function createHTTPServer(
   const upstreamSlot: { ws: WebSocket | undefined } = { ws: undefined };
   const server = createServer((request, response) => {
     const path = requestPath(request);
+    if (path === "/guest-room") {
+      void serveConversationUser(request, response);
+      return;
+    }
+
 
     // /api — capnweb HTTP-batch endpoint. Single POST per call;
     // request body carries the serialized message, response body

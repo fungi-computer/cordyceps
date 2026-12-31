@@ -1,5 +1,5 @@
 # Same pinned Ubuntu/glibc floor as Cordyceps' retained Linux patch builder.
-FROM ubuntu:22.04@sha256:08ea48a03a3e78ebc7cd526e6a275053223aadd88bfc09cc49b06d5281525fde AS build
+FROM ubuntu:22.04@sha256:08ea48a03a3e78ebc7cd526e6a275053223aadd88bfc09cc49b06d5281525fde AS tools
 ARG TARGET=linux-x64
 # arm64 needs one static library, libcap.a, beside the cross compiler. It is
 # downloaded and unpacked, not installed: installing it pulls in libc6:arm64,
@@ -25,6 +25,31 @@ RUN if [ "$TARGET" = linux-arm64 ]; then \
 # prefer_static is a maintained Meson option newer than Jammy's Meson.
 RUN pip3 install --no-cache-dir meson==1.10.2
 COPY --from=node:24.20.0-trixie-slim@sha256:a747ad80c8a161b650d79a6da9c422005b91148b18b8d2c669eb5a0b7c07e600 /usr/local/bin/node /usr/local/bin/node
+
+# Only the cross-architecture namespace generator needs the newer syscall
+# database. Link it statically into build tools; no libseccomp is shipped.
+# Keep Jammy's generator for the two older filters, and for native x64:
+# those filters must not change as a side effect of fixing ARM cross-builds.
+FROM tools AS namespace-generator
+RUN apt-get update && apt-get install -y --no-install-recommends gperf \
+    && rm -rf /var/lib/apt/lists/*
+ARG LIBSECCOMP_SOURCE_SHA256
+COPY --from=seccomp-upstream source.tar.gz /libseccomp.tar.gz
+RUN printf '%s  /libseccomp.tar.gz\n' "$LIBSECCOMP_SOURCE_SHA256" | sha256sum -c - \
+    && mkdir /libseccomp \
+    && tar -xzf /libseccomp.tar.gz --strip-components=1 -C /libseccomp \
+    && cd /libseccomp && ./configure --prefix=/generator --disable-shared --enable-static --disable-python \
+    && make -j 2 && make install
+COPY vendor/seccomp-unix-block.c /namespace-generator.c
+RUN cc -O2 -Wall -Wextra -Werror -I/generator/include /namespace-generator.c \
+      /generator/lib/libseccomp.a -o /namespace-generator
+
+FROM tools AS build
+ARG TARGET=linux-x64
+COPY --from=namespace-generator /namespace-generator /namespace-generator
+COPY --from=namespace-generator /libseccomp/tools/scmp_bpf_sim /filter-tools/scmp_bpf_sim
+COPY --from=namespace-generator /libseccomp/tools/scmp_bpf_disasm /filter-tools/scmp_bpf_disasm
+COPY --from=namespace-generator /libseccomp/tools/scmp_sys_resolver /filter-tools/scmp_sys_resolver
 ARG SOURCE_SHA256
 # build.mjs supplies the pinned tarball from its host cache (build context
 # "upstream"); the build itself fetches nothing.
@@ -49,6 +74,9 @@ RUN test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35" \
       $(if [ "$TARGET" = linux-arm64 ]; then printf aarch64; else printf x86_64; fi) unix \
     && /compiled/seccomp-generator /out/fungi-seccomp-workspace.bpf \
       $(if [ "$TARGET" = linux-arm64 ]; then printf aarch64; else printf x86_64; fi) workspace \
+    && $(if [ "$TARGET" = linux-arm64 ]; then printf /namespace-generator; else printf /compiled/seccomp-generator; fi) /out/fungi-seccomp-namespaces.bpf \
+      $(if [ "$TARGET" = linux-arm64 ]; then printf aarch64; else printf x86_64; fi) namespaces \
+    && node /source/verify-filters.mjs "$TARGET" /out \
     && chmod 0755 /out/fungi-bwrap \
     && patchelf --print-needed /out/fungi-bwrap > /needed \
     && while read -r lib; do \

@@ -19,3 +19,12 @@ export const seccompPin = Object.freeze({
   licenseSha256:
     "1210bc93eb85dd786c33192d5bcb7153a93922fa99fbc1512af6a7199cb41080",
 });
+
+/** Build-only syscall database for cross-generating the namespace filter. */
+export const libseccompPin = Object.freeze({
+  version: "2.6.1",
+  sourceUrl:
+    "https://github.com/seccomp/libseccomp/releases/download/v2.6.1/libseccomp-2.6.1.tar.gz",
+  sourceSha256:
+    "501f66c667225d53791b97e1d7cf85ab764c297d04881f60f38f451c4b0ee1be",
+});

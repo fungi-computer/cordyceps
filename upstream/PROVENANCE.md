@@ -171,3 +171,10 @@
   pages. Never `FULL`: it moves pages inside the transaction that clears old
   versions, and the journal is in memory.
   `test/computerd-shim.test.mjs` covers both.
+
+- computerd/src/cli/computerd.ts: /guest-room delegates only to
+  Cordyceps' src/conversation-user.mjs, a versioned, bounded Node IPC door
+  supplied by the Computer image's root supervisor. Without its running
+  capability, the daemon returns unsupported. It never uses Runner, Files,
+  image RPC, SSH or owner credentials for conversation-user work. Existing
+  FUSE and owner command routes are unchanged.
