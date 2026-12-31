@@ -1,5 +1,17 @@
 # @fungi.computer/cordyceps
 
+## 0.6.1
+
+### Patch Changes
+
+- Changes since 0.6.0:
+
+  - fix(computer): age mid-walk writes from their own ctime
+  - fix(computer): settle unchanged disk stamps after clock rollback
+  - fix(computer): notice rapid same-size disk edits during saves
+
+- @fungi.computer/computer-contract@0.8.1
+
 ## 0.6.0
 
 ### Minor Changes

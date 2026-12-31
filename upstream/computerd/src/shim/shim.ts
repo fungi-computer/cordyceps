@@ -8,7 +8,8 @@
 // Model:
 //
 //   - A "shadow" snapshot records what we last successfully synced.
-//     Map<path, { kind: "file" | "dir"; size: number; mtimeMs: number }>.
+//     File shadows hold a content digest and an exact disk stamp with its
+//     first-seen fence and settlement state.
 //
 //   - VFS -> disk runs off vfs.watchAsync("/", { recursive: true }).
 //     On each event we read the VFS, write the host fs, and update
@@ -55,6 +56,18 @@
 // for it. What the disk could not take is
 // remembered as `unwritten`, reported as `unplacedFiles` and tried again on the
 // next requested reconcile.
+//
+// Disk stamps (Botanical local change): size, device, inode, mtimeNs and
+// ctimeNs. Before each walk, syncfs fences each Linux filesystem once; other
+// platforms retain the metadata walk without fsync. On ext4, writeback re-protects
+// mapped pages, making their next write update the times again. A stamp fresh
+// at the fence remains uncertain, including when a long walk reaches it late.
+// Age uses ctime; only ctime ahead of the current fence uses first-seen fallback.
+// Settlement requires age > 2s + size/(50MiB/s), a heuristic, not a proof that
+// an in-flight write has ended. Such a file is read again; waiting cannot
+// certify the earlier read. A last
+// save always walks, but never rereads settled content solely because it is
+// the last save. This is still a live copy, not an atomic database snapshot.
 
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, type Dirent, lstatSync } from "node:fs";
@@ -92,6 +105,8 @@ import {
   zeros,
 } from "./file-chunks.js";
 import { type FolderId, FolderWatch, FULL_CHECK_MS } from "./folder-watch.js";
+import { type FileStamp, fileStamp, sameStamp, settledStamp } from "./file-stamp.js";
+import { WritebackPass } from "./disk-writeback.js";
 
 export interface ShimMount {
   unmount(): Promise<void>;
@@ -145,8 +160,8 @@ export interface MountShimOptions {
 
 interface ShadowEntry {
   kind: "file" | "dir" | "link";
-  size: number;
-  mtimeMs: number;
+  // Keep the first fence for this exact stamp, including while still uncertain.
+  stamp?: FileStamp & { firstSeenFenceMs: number; settled: boolean };
   // Digest of the file's chunks the last time we synced. Used to
   // detect "echo" events: when a disk→VFS write triggers the VFS
   // watcher, the watcher reads the VFS and sees content that
@@ -285,14 +300,14 @@ export async function mountShim(options: MountShimOptions): Promise<ShimMount> {
       whole = undefined;
       const at = performance.now();
       await retryUnwritten(vfs, mount, shadow, unwritten);
-      const checked = await reconcileDiskToVfs(
+      const { left: checked, racy } = await reconcileDiskToVfs(
         vfs,
         mount,
         shadow,
         unwritten,
         watch,
       );
-      if (checked.unsavedFiles.total + checked.unplacedFiles.total === 0)
+      if (!racy && checked.unsavedFiles.total + checked.unplacedFiles.total === 0)
         whole = { at, left: checked };
       return checked;
     });
@@ -342,6 +357,9 @@ export async function mountShim(options: MountShimOptions): Promise<ShimMount> {
         // ignore
       }
       await watchLoop;
+      // Initial reconcile/report proof can still be queued even when the VFS
+      // watcher is idle. No disk work may outlive unmount and its folder.
+      await chain;
     },
     async flush(): Promise<void> {
       if (stopped) return;
@@ -363,7 +381,13 @@ export async function mountShim(options: MountShimOptions): Promise<ShimMount> {
 
 type Entry =
   | { kind: "dir"; mtimeMs: number; id?: FolderId }
-  | { kind: "file"; size: number; mtimeMs: number }
+  | {
+      kind: "file";
+      size: number;
+      mtimeMs: number;
+      stamp?: FileStamp;
+      fencedAtMs?: number;
+    }
   | { kind: "link"; target: string; mtimeMs: number };
 
 /**
@@ -414,31 +438,56 @@ function vfsParents(
 async function diskEntry(
   hostPath: string,
   onOwnDisk = false,
+  writeback?: WritebackPass,
 ): Promise<Entry | undefined> {
   let stat;
   try {
     // A turn through Node's thread pool costs five times the look itself. Only a
     // drive that may not answer is worth it.
-    stat = onOwnDisk ? lstatSync(hostPath) : await fsLstat(hostPath);
+    stat = onOwnDisk
+      ? lstatSync(hostPath, { bigint: true })
+      : await fsLstat(hostPath, { bigint: true });
   } catch (error) {
     if (isGone(error)) return undefined;
     throw error;
+  }
+  if (writeback !== undefined && writeback.at(stat.dev) === undefined) {
+    // Keep a fence failure apart from ENOENT on the entry itself. A missing
+    // sync executable must not make us delete a file as if it had gone.
+    await writeback.fence(hostPath, stat.dev);
+    try {
+      stat = onOwnDisk
+        ? lstatSync(hostPath, { bigint: true })
+        : await fsLstat(hostPath, { bigint: true });
+    } catch (error) {
+      if (isGone(error)) return undefined;
+      throw error;
+    }
   }
   if (stat.isSymbolicLink()) {
     return {
       kind: "link",
       target: await fsReadlink(hostPath),
-      mtimeMs: stat.mtimeMs,
+      mtimeMs: Number(stat.mtimeNs) / 1_000_000,
     };
   }
   if (stat.isDirectory())
     return {
       kind: "dir",
-      mtimeMs: stat.mtimeMs,
-      id: { dev: stat.dev, ino: stat.ino },
+      mtimeMs: Number(stat.mtimeNs) / 1_000_000,
+      id: { dev: Number(stat.dev), ino: Number(stat.ino) },
     };
-  if (stat.isFile())
-    return { kind: "file", size: stat.size, mtimeMs: stat.mtimeMs };
+  if (stat.isFile()) {
+    const stamp = fileStamp(stat);
+    const fencedAtMs = writeback?.at(stat.dev);
+    return {
+      kind: "file",
+      size: Number(stat.size),
+      mtimeMs: Number(stat.mtimeNs) / 1_000_000,
+      stamp,
+      fencedAtMs,
+    };
+  }
   return undefined;
 }
 
@@ -447,9 +496,13 @@ function sameEntry(a: Entry | undefined, b: Entry | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   // A folder's time also changes when something inside it does.
   if (a.kind === "dir") return b.kind === "dir";
-  if (a.mtimeMs !== b.mtimeMs) return false;
-  if (a.kind === "file") return b.kind === "file" && a.size === b.size;
-  return b.kind === "link" && a.target === b.target;
+  if (a.kind === "file") {
+    if (b.kind !== "file" || a.size !== b.size) return false;
+    if (a.stamp !== undefined || b.stamp !== undefined)
+      return a.stamp !== undefined && b.stamp !== undefined && sameStamp(a.stamp, b.stamp);
+    return a.mtimeMs === b.mtimeMs;
+  }
+  return b.kind === "link" && a.mtimeMs === b.mtimeMs && a.target === b.target;
 }
 
 /** Every parent of `hostPath` below the mount is a real folder or missing. */
@@ -640,7 +693,7 @@ async function syncVfsPathToDisk(
       await makeRoom(hostPath, disk, prev);
       await fsMkdir(hostPath, { recursive: true });
     }
-    shadow.set(vfsPath, dirShadow(entry.mtimeMs));
+    shadow.set(vfsPath, { kind: "dir" });
     return;
   }
 
@@ -670,11 +723,12 @@ async function syncVfsPathToDisk(
       makeRoom(hostPath, disk, prev),
     );
   }
-  const after = await fsLstat(hostPath);
+  await fsLstat(hostPath);
   shadow.set(vfsPath, {
     kind: "file",
-    size,
-    mtimeMs: after.mtimeMs,
+    // This outgoing path did not fence the disk before reading it. Only a
+    // subsequent fenced reconcile can certify its stamp, even if it is old.
+    stamp: undefined,
     contentHash: digest,
   });
 }
@@ -723,8 +777,8 @@ async function overwriteFile(
       length - Math.min(size, blocks * 512),
     );
     old = await openToRead(hostPath);
-    const now = await file.stat();
-    if (now.size !== disk.size || now.mtimeMs !== disk.mtimeMs)
+    const now = await file.stat({ bigint: true });
+    if (disk.stamp === undefined || !sameStamp(now, disk.stamp))
       throw new ChangedMeanwhileError();
     try {
       // The new end first: a failure there leaves every old byte in place.
@@ -758,9 +812,9 @@ async function overwriteFile(
         // Parts of both versions stay on disk. They are no edit either.
         console.error(`[shim] failed to put a file back: ${errorCode(failure)}`);
       }
-      const left = await file.stat();
+      const left = await file.stat({ bigint: true });
       throw new PartWayError(
-        { kind: "file", size: left.size, mtimeMs: left.mtimeMs },
+        { kind: "file", size: Number(left.size), mtimeMs: Number(left.mtimeNs) / 1_000_000, stamp: fileStamp(left) },
         error,
       );
     }
@@ -994,9 +1048,10 @@ async function reconcileDiskToVfs(
   shadow: Shadow,
   unwritten: Unwritten,
   watch: FolderWatch,
-): Promise<LeftBehind> {
+): Promise<{ left: LeftBehind; racy: boolean }> {
   const mountPoint = mount.path;
   let foundChange = false;
+  let racy = false;
   const seen = new Set<string>();
   const unsaved: string[] = [];
   // Those of them the file itself is not to blame for.
@@ -1004,11 +1059,17 @@ async function reconcileDiskToVfs(
   // Folders the walk could not read: what the shadow has under them is
   // not known to be gone.
   const unread: string[] = [];
+  // The walk may take seconds. A page dirtied AFTER this fence must never
+  // become "old" merely because we reach its file late in a long walk.
+  const writeback = new WritebackPass();
+  const root = await fsLstat(mountPoint);
+  await writeback.fence(mountPoint, BigInt(root.dev));
   await watch.begin();
   await walkDisk(
     mountPoint,
     mountPoint,
-    await fsLstat(mountPoint).catch(() => undefined),
+    writeback,
+    root,
     watch,
     (vfsPath, error) => {
       unread.push(vfsPath);
@@ -1030,12 +1091,21 @@ async function reconcileDiskToVfs(
       try {
         if (!(await reconcileEntry(vfs, mount, shadow, hostPath, vfsPath, disk)))
           unsaved.push(path);
+        if (disk.kind === "file" && shadow.get(vfsPath)?.stamp?.settled !== true)
+          racy = true;
       } catch (error) {
         // Counted and reported; one entry never stops the others.
+        if (synced?.kind === "file")
+          shadow.set(vfsPath, { ...synced, stamp: undefined });
         unsaved.push(path);
         if (!(error instanceof UnreadableFileError)) failed.push(path);
       }
-      if (shadow.get(vfsPath) !== synced) foundChange = true;
+      const saved = shadow.get(vfsPath);
+      if (
+        saved?.kind !== synced?.kind ||
+        saved?.contentHash !== synced?.contentHash ||
+        saved?.target !== synced?.target
+      ) foundChange = true;
     },
   );
   // Without the folder itself there is no snapshot to describe.
@@ -1085,11 +1155,11 @@ async function reconcileDiskToVfs(
   }
   const missing = listed([...unsaved, ...unread.map((folder) => `${folder}/`)]);
   const notStored = listed(failed).total;
-  return {
+  return { racy, left: {
     unsavedFiles:
       notStored === 0 ? missing : { ...missing, failed: notStored },
     unplacedFiles: listed(unplaced),
-  };
+  } };
 }
 
 /** The files among `paths` somebody expects to keep: the first by name, and how many. */
@@ -1120,7 +1190,7 @@ async function reconcileEntry(
       // Already there after a concurrent create; otherwise it was not made.
       if (vfsEntryAt(vfs, vfsPath)?.kind !== "dir") throw error;
     }
-    shadow.set(vfsPath, dirShadow(disk.mtimeMs));
+    shadow.set(vfsPath, { kind: "dir" });
     return true;
   }
   if (disk.kind === "link") {
@@ -1138,16 +1208,45 @@ async function reconcileEntry(
     if (made?.kind === "link") shadow.set(vfsPath, linkShadow(made));
     return true;
   }
-  // File. Skip if the shadow says we already have this exact
-  // (size, mtime) — that's our "did anything change?" check.
+  // Writeback preceded the look. An old, exact stamp can be reused; a fresh
+  // read remains uncertain until a later fenced read of settled bytes.
   if (
     prev?.kind === "file" &&
-    prev.size === disk.size &&
-    prev.mtimeMs === disk.mtimeMs
+    prev.stamp !== undefined &&
+    prev.stamp.settled &&
+    disk.stamp !== undefined &&
+    sameStamp(prev.stamp, disk.stamp)
   ) {
     return true;
   }
+  let stamp: ShadowEntry["stamp"];
+  if (disk.stamp !== undefined && disk.fencedAtMs !== undefined) {
+    const firstSeenFenceMs =
+      prev?.stamp !== undefined && sameStamp(prev.stamp, disk.stamp)
+        ? Math.min(prev.stamp.firstSeenFenceMs, disk.fencedAtMs)
+        : disk.fencedAtMs;
+    stamp = {
+      ...disk.stamp,
+      firstSeenFenceMs,
+      settled:
+        settledStamp(disk.stamp, disk.fencedAtMs, firstSeenFenceMs) !== undefined,
+    };
+  }
   const store = storeOf(vfs);
+  // Verification reads bytes, but unchanged files need no staged blobs or
+  // revision. Retain the stamp from BEFORE this read, never one sampled after.
+  if (
+    prev?.kind === "file" &&
+    vfsEntryAt(vfs, vfsPath)?.kind === "file" &&
+    prev.contentHash === digestOf(store.fileChunksSync(vfsPath)) &&
+    await diskHolds(hostPath, store.fileChunksSync(vfsPath))
+  ) {
+    shadow.set(vfsPath, {
+      ...prev,
+      stamp,
+    });
+    return true;
+  }
   let chunks: StagedChunk[];
   try {
     chunks = await stageFile(store, hostPath);
@@ -1158,12 +1257,18 @@ async function reconcileEntry(
     throw error;
   }
   try {
+    const digest = digestOf(chunks);
+    if (prev?.kind === "file" && digest === prev.contentHash) {
+      // Only certainty changed on disk. A push may have changed/deleted the
+      // VFS while this walk yielded; never echo old disk bytes over that edit.
+      shadow.set(vfsPath, { ...prev, stamp });
+      return true;
+    }
     if (!vfsMakeRoom(vfs, mount.path, vfsPath, "file", prev)) return false;
     // Content-equal short-circuit: if the VFS already holds the same
     // bytes (e.g. an editor save that wrote identical content)
     // refresh the shadow without re-writing the VFS, which would
     // otherwise bump vfs_meta.rev and echo back over the watch loop.
-    const digest = digestOf(chunks);
     if (
       vfsEntryAt(vfs, vfsPath)?.kind !== "file" ||
       digestOf(store.fileChunksSync(vfsPath)) !== digest
@@ -1171,8 +1276,7 @@ async function reconcileEntry(
       store.linkChunksSync(vfsPath, chunks);
     shadow.set(vfsPath, {
       kind: "file",
-      size: disk.size,
-      mtimeMs: disk.mtimeMs,
+      stamp,
       contentHash: digest,
     });
     return true;
@@ -1213,6 +1317,7 @@ function vfsMakeRoom(
 async function walkDisk(
   root: string,
   current: string,
+  writeback: WritebackPass,
   id: FolderId | undefined,
   watch: FolderWatch,
   skip: (vfsPath: string, error: unknown) => void,
@@ -1239,7 +1344,11 @@ async function walkDisk(
     let entry: Entry | undefined;
     try {
       // A folder may be the mount point of a drive that no longer answers.
-      entry = await diskEntry(hostPath, onOwnDisk && !found.isDirectory());
+      entry = await diskEntry(
+        hostPath,
+        onOwnDisk && !found.isDirectory(),
+        writeback,
+      );
     } catch (error) {
       skip(toVfsPath(root, hostPath), error);
       continue;
@@ -1250,7 +1359,7 @@ async function walkDisk(
     await visit(hostPath, vfsPath, entry);
     // Only a real folder is walked into; a link is one entry.
     if (entry.kind === "dir") {
-      await walkDisk(root, hostPath, entry.id, watch, skip, visit);
+      await walkDisk(root, hostPath, writeback, entry.id, watch, skip, visit);
     }
   }
 }
@@ -1380,15 +1489,9 @@ function errorCode(error: unknown): string {
   return error instanceof Error ? error.name : "unknown";
 }
 
-function dirShadow(mtimeMs: number): ShadowEntry {
-  return { kind: "dir", size: 0, mtimeMs };
-}
-
-function linkShadow(entry: { target: string; mtimeMs: number }): ShadowEntry {
+function linkShadow(entry: { target: string }): ShadowEntry {
   return {
     kind: "link",
-    size: 0,
-    mtimeMs: entry.mtimeMs,
     target: entry.target,
   };
 }

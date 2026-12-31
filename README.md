@@ -151,11 +151,10 @@ mount.
 Computerd requires Node 22.13 or newer. A FUSE mount needs the matching host or
 container support; the daemon's automatic backend selection can choose the shim
 when a FUSE device is unavailable. The shim reconciles writes across the
-host-folder boundary and can have races between writers; it is intended for
-Local fallback use. The daemon's virtual filesystem is not itself durable on
-disk. When `UPSTREAM_URL` is configured, the vendored sync client connects the
-virtual filesystem to that upstream; persistence and recovery depend on that
-owner.
+host-folder boundary and can have races between writers. The daemon's virtual
+filesystem is not itself durable on disk. When `UPSTREAM_URL` is configured, the
+vendored sync client connects the virtual filesystem to that upstream;
+persistence and recovery depend on that owner.
 
 Sync snapshots commit dirty open-file buffers before capturing their cursor,
 without closing the file handles. A failed commit or shim reconciliation refuses
@@ -163,6 +162,83 @@ the snapshot and preserves the dirty bytes for another save. A requested
 teardown checkpoint requires the snapshot's flush confirmation. Ordinary
 synchronization does not require that proof; an older peer remains usable for
 ordinary work but cannot qualify a teardown save.
+
+The disk shim compares size, device, inode, modification time and change time
+without rounding nanoseconds. A reusable stamp must be older than **2 seconds
+plus size / (50 MiB/s)**, aging from kernel change time. Only while ctime is
+ahead of the current pre-writeback fence does age use the earlier of ctime and
+the fence at which that exact stamp was first seen. This settles an unchanged
+file whose ctime is ahead of the clock after a clock rollback or on a faster
+machine. A changed stamp starts its own observation window. The comparison uses
+the start of the writeback fence, before the file is read: a long walk or a wait
+after a read cannot make its earlier stamp trustworthy. An unsettled file is
+read again in the next pass. Last saves always walk, including unsettled files;
+settled, matching files need metadata rather than another content read.
+
+A `chmod`/`chown` sweep changes ctime even when content is unchanged: the first
+pass content-reads the affected tree, and further passes can reread it until the
+new stamps settle. The size-scaled window also has a repeated-read cost: for a
+fresh 10 GiB stamp it is **206.8 seconds**, and each pass in that window would
+require another full content read, not just a metadata walk. That is the rule's
+cost, not a claim that the shim supports a 10 GiB file: its existing per-file
+limit remains just under 2 GiB. The manual 10 GiB benchmark below measures
+physical writeback/read cost separately from shim ingestion.
+
+On Linux, coreutils `sync` must be in `PATH`. Each walk uses `sync -f` once per
+filesystem, including submounts, before sampling reusable stamps; a failed fence
+refuses the save. On the pinned Linux 6.1.141/ext4 guest, writeback re-protects
+dirty mapped pages so later mapped writes update their times. Other platforms
+keep the metadata walk without any added fsync. macOS mmap behavior and cost are
+**not qualified** here.
+
+The settling interval is a heuristic, not proof that a write syscall has ended.
+A sufficiently slow in-flight write can outlast it and later change bytes
+without another stamp change, even after `syncfs` or `fdatasync`. The separate
+#3889 writer pause is intended to close the live-writer gap during the final
+copy; it is not built here and is not a reason to call this copy atomic today.
+It also cannot retroactively repair a stamp already accepted during an
+over-budget write. There is no open-file inventory or content fallback.
+
+Saved folders are **not restricted to ext4**: an attached folder or a submount
+can be tmpfs. The guest room's private tmpfs namespace does not exclude those
+cases. tmpfs does not get the ext4 mapped-write timestamp guarantee; its
+writable-mmap case remains a known limit, retained as a test of that limit.
+
+The regression can be stressed without sleeps or retries of individual saves:
+
+```sh
+pnpm --filter @fungi.computer/cordyceps build
+SHIM_SQLITE_REPETITIONS=1000 node --import tsx --test \
+  --test-name-pattern='a program that has the file open|a real daemon saves same-tick|last save keeps SQLite' \
+  packages/cordyceps/test/computerd-shim.test.mjs
+```
+
+For the kernel rule and its cost on ext4, the explicit local qualification uses
+the pinned Docker guest kernel, KVM, Firecracker, a static `/usr/bin/busybox`,
+`cc` and `mkfs.ext4`. It fetches nothing, needs no host root, and creates only
+its own disposable disk under `.botanical/`. `--benchmark` writes **10 GiB** of
+real file data plus 100,000 small files on a 12 GiB guest disk; it is not a
+sparse-file timing. The console records dirty bytes and clean/dirty writeback
+separately. It deletes its own disk/tree and retains the console and config.
+
+```sh
+pnpm --filter @fungi.computer/cordyceps run prove:shim-writeback \
+  --kernel /path/to/pinned/vmlinux --benchmark
+```
+
+The long-write falsification is separate from the cost benchmark. It limits a
+writer inside the disposable guest's own cgroup, not the host. On the pinned
+kernel these commands demonstrate the known limit and exit nonzero: a complete
+file inspection can finish before the write, whose eventual completion leaves
+the same stamp. `--file-sync` selects `fdatasync` instead of `syncfs`. This
+failure is not reported as a passing repaired case.
+
+```sh
+pnpm --filter @fungi.computer/cordyceps run prove:shim-writeback \
+  --kernel /path/to/pinned/vmlinux --long-write
+pnpm --filter @fungi.computer/cordyceps run prove:shim-writeback \
+  --kernel /path/to/pinned/vmlinux --long-write --file-sync
+```
 
 ## Contribute and license
 

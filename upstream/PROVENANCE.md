@@ -171,10 +171,34 @@
   pages. Never `FULL`: it moves pages inside the transaction that clears old
   versions, and the journal is in memory.
   `test/computerd-shim.test.mjs` covers both.
-
 - computerd/src/cli/computerd.ts: /guest-room delegates only to
   Cordyceps' src/conversation-user.mjs, a versioned, bounded Node IPC door
   supplied by the Computer image's root supervisor. Without its running
   capability, the daemon returns unsupported. It never uses Runner, Files,
   image RPC, SSH or owner credentials for conversation-user work. Existing
   FUSE and owner command routes are unchanged.
+
+- `computerd/src/shim/{shim,file-stamp,disk-writeback}.ts`: disk shadows compare
+  size, device, inode and exact mtime/ctime nanoseconds. A fresh stamp is not
+  reusable, even when a long walk or a wait later makes it old. A Linux walk
+  fences each filesystem with coreutils `sync -f` (`syncfs`) before sampling
+  stamps; other platforms keep the metadata walk without added fsync.
+  On the pinned ext4 guest this re-protects dirty mapped pages so
+  their next write updates timestamps again. Last saves walk metadata without
+  reading every settled file. Outgoing writes and older shadows have no
+  certified stamp until a fenced read. These shadows are memory-only: there
+  is no persisted-data migration. `test/computerd-shim.test.mjs` includes the
+  real daemon/SQLite regression; `scripts/prove-shim-writeback.mjs` qualifies
+  the one-page mapped-write case on the pinned Docker guest kernel and ext4.
+  The selected settling heuristic is strict age > 2s + size/(50MiB/s), measured
+  before the fence/read. Shadows remember when each exact stamp was first
+  seen at a fence. Only while ctime is ahead of the current fence does age use
+  min(ctime, first-seen fence), so future ctimes after a clock rollback settle
+  too. Otherwise ctime alone owns age, including writes during a long walk;
+  an exact stamp change resets the observation window.
+  Linux images/attached hosts must supply coreutils `sync` in PATH.
+  The manual `--long-write` counterexample remains a known limit even
+  after either writeback fence. tmpfs is not excluded by saved-folder mounts
+  and does not have the ext4 mapped-write guarantee. macOS is not qualified.
+  No process inspection or content fallback is added. The separate #3889 pause
+  addresses writers during the final copy, not a previously miscertified stamp.

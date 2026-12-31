@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { ReadableStream } from "node:stream/web";
 import { newWebSocketRpcSession } from "@fungi.computer/capnweb";
@@ -30,11 +30,14 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test, { after } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath, URL } from "node:url";
 import { build } from "esbuild";
 import { bundleComputerd } from "../scripts/bundle.mjs";
+import { hangLimitMs } from "../../../tooling/repository/scripts/test-limits.mjs";
 
 // Match the shipped daemon's one CommonJS graph: loading computerd through
 // tsx and DOFS through ESM creates separate module-local write buffer caches.
@@ -48,6 +51,8 @@ await bundleComputerd({
   stdin: {
     contents: `
       export { mountShim } from "./upstream/computerd/src/shim/shim.ts";
+      export { sameStamp, settledStamp } from "./upstream/computerd/src/shim/file-stamp.ts";
+      export { WritebackPass } from "./upstream/computerd/src/shim/disk-writeback.ts";
       export { makeFUSEOps } from "./upstream/computerd/src/fuse/driver.ts";
       export { createNodeVirtualFileSystem } from "./upstream/computerd/src/fuse/vfs.ts";
       export { clearOldVersions, openStore } from "./upstream/computerd/src/fuse/store.ts";
@@ -68,6 +73,9 @@ await bundleComputerd({
 });
 const {
   mountShim,
+  sameStamp,
+  settledStamp,
+  WritebackPass,
   makeFUSEOps,
   createNodeVirtualFileSystem,
   clearOldVersions,
@@ -85,6 +93,8 @@ const {
   SQLiteTestStorage,
   listWriteBuffers,
 } = createRequire(import.meta.url)(fixturePath);
+const sqliteRepetitions = Number(process.env.SHIM_SQLITE_REPETITIONS ?? 1);
+assert.ok(Number.isSafeInteger(sqliteRepetitions) && sqliteRepetitions > 0);
 
 // The hosted driver has its own DOFS origin tracking. Bundle its real graph
 // separately instead of substituting the daemon's different DOFS owner.
@@ -119,6 +129,115 @@ function emptyHostComputer() {
   return { db, fs: new vendor.SQLiteWorkspaceProvider(db) };
 }
 
+// Register tests only after both asynchronous fixture builds. An early test
+// can finish the root suite during a later top-level await and run its cleanup.
+test(
+  "each device is fenced once, against the time before its writeback",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    let wall = 10_000;
+    t.mock.method(Date, "now", () => wall);
+    const paths = [];
+    t.mock.method(
+      childProcess,
+      "execFile",
+      (_command, args, _options, callback) => {
+        paths.push(args[2]);
+        wall += 10_000;
+        callback(null, "", "");
+      },
+    );
+    const pass = new WritebackPass();
+    await pass.fence("/root", 1n);
+    await pass.fence("/root/another-file", 1n);
+    await pass.fence("/root/submount", 2n);
+    assert.deepEqual(paths, ["/root", "/root/submount"]);
+    assert.equal(pass.at(1n), 10_000);
+    assert.equal(pass.at(2n), 20_000);
+    assert.equal(pass.at(3n), undefined);
+  },
+);
+
+test("disk stamps keep nanoseconds, identity and ctime; fresh or future ctimes are uncertain", () => {
+  const at = Date.now();
+  const old = BigInt(at - 10_000) * 1_000_000n;
+  const stamp = { dev: 1n, ino: 2n, size: 8192n, mtimeNs: old, ctimeNs: old };
+  assert.deepEqual(settledStamp(stamp, at), stamp);
+  for (const field of ["dev", "ino", "size", "mtimeNs", "ctimeNs"])
+    assert.equal(
+      sameStamp(stamp, { ...stamp, [field]: stamp[field] + 1n }),
+      false,
+      field,
+    );
+  for (const time of [at - 1, at, at + 10_000]) {
+    const fresh = BigInt(time) * 1_000_000n;
+    assert.deepEqual(settledStamp({ ...stamp, mtimeNs: fresh }, at), {
+      ...stamp,
+      mtimeNs: fresh,
+    });
+    assert.equal(settledStamp({ ...stamp, ctimeNs: fresh }, at), undefined);
+  }
+});
+
+test("a mid-walk write is not settled by the next fence before its own age budget", () => {
+  const firstFence = 1_800_000_000_000;
+  const writtenAt = firstFence + 29_000;
+  const ctimeNs = BigInt(writtenAt) * 1_000_000n;
+  const stamp = {
+    dev: 1n,
+    ino: 2n,
+    size: 1024n ** 3n,
+    mtimeNs: ctimeNs,
+    ctimeNs,
+  };
+  assert.equal(settledStamp(stamp, firstFence, firstFence), undefined);
+  // The walk took 30 seconds; this 1-GiB stamp is only one second old.
+  assert.equal(settledStamp(stamp, firstFence + 30_000, firstFence), undefined);
+  assert.equal(settledStamp(stamp, writtenAt, firstFence), undefined);
+  assert.equal(settledStamp(stamp, writtenAt + 22_480, firstFence), undefined);
+  assert.deepEqual(settledStamp(stamp, writtenAt + 22_481, firstFence), stamp);
+});
+
+test("a future ctime ages from its first-seen fence with the same strict budget", () => {
+  const firstSeen = 1_800_000_000_000;
+  const future = BigInt(firstSeen + 3_600_000) * 1_000_000n;
+  const stamp = {
+    dev: 1n,
+    ino: 2n,
+    size: 1024n ** 2n,
+    mtimeNs: future,
+    ctimeNs: future,
+  };
+  assert.equal(settledStamp(stamp, firstSeen + 2020, firstSeen), undefined);
+  assert.deepEqual(settledStamp(stamp, firstSeen + 2021, firstSeen), stamp);
+  assert.equal(settledStamp(stamp, firstSeen + 2021), undefined);
+});
+
+test("settlement is strictly older than 2s plus size at 50MiB/s", () => {
+  const at = 1_800_000_000_000;
+  const nowNs = BigInt(at) * 1_000_000n;
+  for (const size of [
+    0n,
+    1n,
+    50n * 1024n ** 2n,
+    1024n ** 3n,
+    10n * 1024n ** 3n,
+  ]) {
+    const boundary =
+      2_000_000_000n + (size * 1_000_000_000n) / (50n * 1024n ** 2n);
+    const stamp = {
+      dev: 1n,
+      ino: 2n,
+      size,
+      mtimeNs: 0n,
+      ctimeNs: nowNs - boundary,
+    };
+    assert.equal(settledStamp(stamp, at), undefined, `boundary size=${size}`);
+    const older = { ...stamp, ctimeNs: stamp.ctimeNs - 1n };
+    assert.deepEqual(settledStamp(older, at), older, `older size=${size}`);
+  }
+});
+
 const text = (path) => readFile(path, "utf8");
 const isLink = async (path) => (await lstat(path)).isSymbolicLink();
 
@@ -150,7 +269,8 @@ async function attach(t, root, computer = emptyComputer(), options = {}) {
       await shim.reconcileNow({ commandRanAt: 0 });
     },
     afterApply: () => shim.flush(),
-    beforeFetch: () => shim.reconcileNow({ commandRanAt: 0 }),
+    beforeFetch: ({ last }) =>
+      shim.reconcileNow(last ? {} : { commandRanAt: 0 }),
   });
   return {
     ...computer,
@@ -1031,42 +1151,541 @@ test("a program's file that took the place of one that failed at close stays", a
   assert.equal(side.fs.readFileSync(file, "utf8"), "from a program\n");
 });
 
-test("a program that has the file open goes on writing to the same file", async (t) => {
+for (let run = 0; run < sqliteRepetitions; run++)
+  test("a program that has the file open goes on writing to the same file", async (t) => {
+    const { root } = await fixture(t);
+    const path = join(root, "important/rows.db");
+    const database = new DatabaseSync(path);
+    t.after(() => database.close());
+    database.exec("CREATE TABLE rows (name TEXT)");
+    const other = join(root, "important/other-name.db");
+    await link(path, other);
+    const side = await attach(t, root);
+    await side.pull();
+    const { ino } = await lstat(path);
+
+    // An edit from outside: the same database with one more row.
+    const copy = join(fixtureDirectory, "copy.db");
+    await writeFile(copy, side.fs.readFileSync(path));
+    const outside = new DatabaseSync(copy);
+    outside.exec("INSERT INTO rows VALUES ('from outside')");
+    outside.close();
+    side.fs.writeFileSync(path, await readFile(copy));
+    await side.push();
+    assert.equal((await lstat(path)).ino, ino);
+    database.exec("INSERT INTO rows VALUES ('from the open program')");
+
+    await side.pull();
+    await writeFile(copy, side.fs.readFileSync(path));
+    const stored = new DatabaseSync(copy);
+    assert.deepEqual(
+      stored
+        .prepare("SELECT name FROM rows ORDER BY rowid")
+        .all()
+        .map(({ name }) => name),
+      ["from outside", "from the open program"],
+    );
+    stored.close();
+    assert.deepEqual(await readFile(other), await readFile(path));
+  });
+
+for (const incoming of ["edit", "delete"]) {
+  test(`an uncertain disk read never undoes an incoming VFS ${incoming}`, async (t) => {
+    const { root } = await fixture(t);
+    const path = join(root, "important/keep.txt");
+    const side = await attach(t, root);
+    await side.pull();
+    const walk = files.readdir;
+    let changed = false;
+    t.mock.method(files, "readdir", (folder, ...args) => {
+      if (folder === root && !changed) {
+        changed = true;
+        if (incoming === "edit") side.vfs.writeFileSync(path, "from VFS\n");
+        else side.vfs.unlinkSync(path);
+      }
+      return walk(folder, ...args);
+    });
+    await side.shim.reconcileNow();
+    assert.equal(changed, true);
+    if (incoming === "edit")
+      assert.equal(side.vfs.readFileSync(path, "utf8"), "from VFS\n");
+    else assert.equal(side.vfs.existsSync(path), false);
+    await side.shim.flush();
+    if (incoming === "edit") assert.equal(await text(path), "from VFS\n");
+    else assert.equal(existsSync(path), false);
+  });
+}
+
+test("unmount drains an initial disk walk before its folder can go away", async (t) => {
   const { root } = await fixture(t);
-  const path = join(root, "important/rows.db");
-  const database = new DatabaseSync(path);
-  t.after(() => database.close());
-  database.exec("CREATE TABLE rows (name TEXT)");
-  const other = join(root, "important/other-name.db");
-  await link(path, other);
+  const gate = Promise.withResolvers();
+  const reading = Promise.withResolvers();
+  const walk = files.readdir;
+  t.mock.method(files, "readdir", async (folder, ...args) => {
+    if (folder === root) {
+      reading.resolve();
+      await gate.promise;
+    }
+    return walk(folder, ...args);
+  });
+  const { vfs } = await createNodeVirtualFileSystem();
+  const shim = await mountShim({ vfs, mountPoint: root });
+  mounted.set(root, [shim]);
+  await reading.promise;
+  let closed = false;
+  const closing = shim.unmount().then(() => {
+    closed = true;
+  });
+  try {
+    await nextTurn();
+    assert.equal(closed, false, "the initial walk is still held");
+  } finally {
+    gate.resolve();
+    await closing;
+  }
+});
+
+test("a fresh file is read again even when its entire disk stamp collides", async (t) => {
+  const { root } = await fixture(t);
+  const path = join(root, "important/keep.txt");
   const side = await attach(t, root);
   await side.pull();
-  const { ino } = await lstat(path);
-
-  // An edit from outside: the same database with one more row.
-  const copy = join(fixtureDirectory, "copy.db");
-  await writeFile(copy, side.fs.readFileSync(path));
-  const outside = new DatabaseSync(copy);
-  outside.exec("INSERT INTO rows VALUES ('from outside')");
-  outside.close();
-  side.fs.writeFileSync(path, await readFile(copy));
-  await side.push();
-  assert.equal((await lstat(path)).ino, ino);
-  database.exec("INSERT INTO rows VALUES ('from the open program')");
-
-  await side.pull();
-  await writeFile(copy, side.fs.readFileSync(path));
-  const stored = new DatabaseSync(copy);
-  assert.deepEqual(
-    stored
-      .prepare("SELECT name FROM rows ORDER BY rowid")
-      .all()
-      .map(({ name }) => name),
-    ["from outside", "from the open program"],
+  const look = fs.lstatSync;
+  const stamp = look(path, { bigint: true });
+  t.mock.method(fs, "lstatSync", (file, ...rest) =>
+    file === path ? stamp : look(file, ...rest),
   );
-  stored.close();
-  assert.deepEqual(await readFile(other), await readFile(path));
+  await side.pull();
+  await writeFile(path, "next\n");
+  await side.pull();
+  assert.equal(side.fs.readFileSync(path, "utf8"), "next\n");
 });
+
+test("an uncertain read is not made certain by waiting after it", async (t) => {
+  const { root } = await fixture(t);
+  const path = join(root, "important/keep.txt");
+  const side = await attach(t, root);
+  await side.pull();
+  const look = fs.lstatSync;
+  const stamp = look(path, { bigint: true });
+  t.mock.method(fs, "lstatSync", (file, ...rest) =>
+    file === path ? stamp : look(file, ...rest),
+  );
+  await side.pull();
+  await writeFile(path, "next\n");
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 10_000);
+  await side.pull();
+  assert.equal(side.fs.readFileSync(path, "utf8"), "next\n");
+});
+
+test("a long walk never ages a post-fence stamp into proof", async (t) => {
+  const { root } = await fixture(t);
+  const path = join(root, "zz-last");
+  await writeFile(path, "keep\n");
+  const side = await attach(t, root);
+  await side.pull();
+  let wall = Date.now();
+  t.mock.method(Date, "now", () => wall);
+  const look = fs.lstatSync;
+  const stamp = look(path, { bigint: true });
+  let advance = true;
+  t.mock.method(fs, "lstatSync", (file, ...rest) => {
+    if (advance && file === join(root, "cloned/README")) {
+      wall += 10_000;
+      advance = false;
+    }
+    return file === path ? stamp : look(file, ...rest);
+  });
+  await side.pull();
+  await writeFile(path, "next\n");
+  await side.pull();
+  assert.equal(side.fs.readFileSync(path, "utf8"), "next\n");
+});
+
+test("a one-hour clock rollback settles 1000 files without losing a real edit", async (t) => {
+  const { root } = await fixture(t);
+  const folder = join(root, "clock-back");
+  await mkdir(folder);
+  const original = Buffer.alloc(32, 0x41);
+  const changed = Buffer.alloc(32, 0x42);
+  const paths = Array.from({ length: 1_000 }, (_, i) => join(folder, `${i}`));
+  for (const path of paths) await writeFile(path, original);
+
+  let wall = Date.now() - 3_600_000;
+  t.mock.method(Date, "now", () => wall);
+  const open = files.open;
+  let bytes = 0;
+  t.mock.method(files, "open", async (path, flags, ...rest) => {
+    const handle = await open(path, flags, ...rest);
+    if (
+      path.startsWith(`${folder}/`) &&
+      (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0
+    ) {
+      const read = handle.read;
+      handle.read = async (...args) => {
+        const result = await read.apply(handle, args);
+        bytes += result.bytesRead;
+        return result;
+      };
+    }
+    return handle;
+  });
+  const side = await attach(t, root, emptyComputer(), { watchedFoldersMax: 0 });
+  await side.pull();
+  assert.ok(bytes >= 32_000, "all real files were initially ingested");
+  for (let pass = 0; pass < 9; pass++) {
+    wall += 250;
+    bytes = 0;
+    await side.pull();
+    assert.ok(bytes >= 32_000, "uncertain stamps still require a fenced read");
+  }
+  bytes = 0;
+  for (let pass = 0; pass < 3; pass++) {
+    wall += 250;
+    await side.pull();
+  }
+  await lastSave(side);
+  assert.equal(bytes, 0, "settled future ctimes cost no content bytes");
+  for (const path of paths)
+    assert.deepEqual(side.fs.readFileSync(path), original);
+
+  await writeFile(paths[0], changed);
+  bytes = 0;
+  await lastSave(side);
+  assert.deepEqual(side.fs.readFileSync(paths[0]), changed);
+  assert.ok(bytes >= 32 && bytes <= 64, "only the real edit was content-read");
+  wall += 250;
+  bytes = 0;
+  await lastSave(side);
+  assert.equal(
+    bytes,
+    32,
+    "the changed stamp starts its own uncertainty window",
+  );
+});
+
+test("an unknown old stamp is read once, not again at every save", async (t) => {
+  const { root } = await fixture(t);
+  const path = join(root, "important/keep.txt");
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 10_000);
+  const side = await attach(t, root, emptyComputer(), { watchedFoldersMax: 0 });
+  await side.pull();
+  // An outgoing write cannot certify a disk stamp: it has not fenced it.
+  side.fs.writeFileSync(path, "next\n");
+  await side.push();
+  const open = files.open;
+  let reads = 0;
+  t.mock.method(files, "open", (file, flags, ...rest) => {
+    if (
+      file === path &&
+      (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0
+    )
+      reads++;
+    return open(file, flags, ...rest);
+  });
+  await side.pull();
+  assert.equal(side.fs.readFileSync(path, "utf8"), "next\n");
+  assert.equal(reads, 1, "unknown is verified once");
+  for (let save = 0; save < 3; save++) await side.pull();
+  await lastSave(side);
+  assert.equal(reads, 1, "settled files cost metadata, not content reads");
+});
+
+test(
+  "failed filesystem writeback refuses the last save",
+  {
+    skip: process.platform !== "linux",
+  },
+  async (t) => {
+    const { root } = await fixture(t);
+    const side = await attach(t, root);
+    await side.pull();
+    t.mock.method(
+      childProcess,
+      "execFile",
+      (command, args, options, callback) => {
+        assert.equal(command, "sync");
+        assert.deepEqual(args, ["-f", "--", root]);
+        callback(
+          Object.assign(new Error("writeback refused"), { code: "EIO" }),
+        );
+      },
+    );
+    await assert.rejects(side.shim.reconcileNow(), /writeback refused/u);
+  },
+);
+
+/** A separate shipped daemon, not the in-process shim fixture. */
+async function daemon(t, root) {
+  const child = spawn(
+    process.execPath,
+    [
+      process.env.SHIM_DAEMON_BUNDLE ??
+        fileURLToPath(new URL("../dist/computerd.cjs", import.meta.url)),
+    ],
+    {
+      env: {
+        PATH: process.env.PATH ?? "",
+        PORT: "0",
+        MOUNT_POINT: root,
+        FUSE_MOUNT: "shim",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const exited = once(child, "exit");
+  let socket;
+  t.after(async () => {
+    socket?.terminate();
+    child.kill("SIGTERM");
+    await exited;
+  });
+  let errors = "";
+  child.stderr.on("data", (chunk) => {
+    errors += String(chunk);
+  });
+  let port;
+  let output = "";
+  for await (const chunk of child.stdout.iterator({ destroyOnReturn: false })) {
+    output += String(chunk);
+    const match = / listening on [^:]+:(\d+) .*backend=shim/u.exec(output);
+    if (match !== null) {
+      port = Number(match[1]);
+      break;
+    }
+  }
+  assert.ok(port, errors);
+  socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  await once(socket, "open");
+  const rpc = newWebSocketRpcSession(socket).sync;
+  return {
+    rpc,
+    async stop() {
+      socket.close();
+      await once(socket, "close");
+      child.kill("SIGTERM");
+      await exited;
+    },
+  };
+}
+
+test(
+  "the daemon's last save keeps SQLite edits with a restored mtime after stop",
+  { timeout: hangLimitMs },
+  async (t) => {
+    const { root } = await fixture(t);
+    const path = join(root, "rows.db");
+    const writer = new DatabaseSync(path);
+    t.after(() => writer.close());
+    writer.exec(
+      "CREATE TABLE rows (name TEXT); INSERT INTO rows VALUES ('first')",
+    );
+    await utimes(path, 1, 1);
+    const running = await daemon(t, root);
+    const { rpc } = running;
+    const saved = emptyHostComputer();
+    await vendor.pullOnce(saved.db, rpc);
+    const before = await stat(path, { bigint: true });
+    writer.exec("INSERT INTO rows VALUES ('second')");
+    await utimes(path, 1, 1);
+    const after = await stat(path, { bigint: true });
+    assert.equal(after.size, before.size);
+    assert.equal(after.mtimeNs, before.mtimeNs);
+    // Even another full last-save walk must not silently reuse the first row.
+    for (let save = 0; save < 3; save++)
+      await vendor.pullOnce(saved.db, rpc, undefined, { flushOpenFiles: true });
+    await running.stop();
+    const copy = join(root, "saved.db");
+    await writeFile(copy, saved.fs.readFileSync(path));
+    const restored = new DatabaseSync(copy);
+    try {
+      assert.deepEqual(
+        restored
+          .prepare("SELECT name FROM rows ORDER BY rowid")
+          .all()
+          .map(({ name }) => name),
+        ["first", "second"],
+      );
+    } finally {
+      restored.close();
+    }
+  },
+);
+
+test(
+  "a real daemon saves same-tick SQLite writes without a wait",
+  { timeout: hangLimitMs * sqliteRepetitions },
+  async (t) => {
+    const { root, outside: away } = await fixture(t);
+    const path = join(root, "rows.db");
+    const copy = join(away, "rows.db");
+    const writer = new DatabaseSync(path);
+    t.after(() => writer.close());
+    writer.exec("CREATE TABLE rows (name TEXT)");
+    await writeFile(copy, await readFile(path));
+    const outside = new DatabaseSync(copy);
+    outside.exec("INSERT INTO rows VALUES ('from outside')");
+    outside.close();
+    const incoming = await readFile(copy);
+    const running = await daemon(t, root);
+    const saved = emptyHostComputer();
+    await vendor.pullOnce(saved.db, running.rpc);
+    const repetitions = sqliteRepetitions;
+    let missed = 0;
+    for (let run = 0; run < repetitions; run++) {
+      saved.fs.writeFileSync(path, incoming);
+      await vendor.pushOnce(saved.db, running.rpc);
+      writer.exec("INSERT INTO rows VALUES ('from the open program')");
+      const after = fs.statSync(path, { bigint: true });
+      assert.equal(after.size, BigInt(incoming.byteLength));
+      // Nothing waits for a tick or retries an individual save.
+      await vendor.pullOnce(saved.db, running.rpc, undefined, {
+        flushOpenFiles: true,
+      });
+      await writeFile(copy, saved.fs.readFileSync(path));
+      const restored = new DatabaseSync(copy);
+      try {
+        const rows = restored
+          .prepare("SELECT name FROM rows ORDER BY rowid")
+          .all()
+          .map(({ name }) => name);
+        if (rows.length !== 2 || rows[1] !== "from the open program") missed++;
+      } finally {
+        restored.close();
+      }
+    }
+    await running.stop();
+    t.diagnostic(JSON.stringify({ repetitions, missed }));
+    assert.equal(
+      missed,
+      0,
+      "a save must include the program's row, also within one tick",
+    );
+  },
+);
+
+/** Keep a real shared mapping writable, without msync or closing it. */
+async function mappedWriter(t, path) {
+  const writer = spawn(
+    "python3",
+    [
+      "-u",
+      "-c",
+      `
+import mmap, sys, time
+with open(sys.argv[1], "r+b") as f:
+    m = mmap.mmap(f.fileno(), 0)
+    m[0] = 65
+    print("ready", flush=True)
+    for line in sys.stdin:
+        time.sleep(0.025)
+        m[0] = ord(line[0])
+        print("written", flush=True)
+`,
+      path,
+    ],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  const exited = once(writer, "exit");
+  const lines = createInterface({ input: writer.stdout });
+  const output = lines[Symbol.asyncIterator]();
+  t.after(async () => {
+    lines.close();
+    writer.kill("SIGTERM");
+    await exited;
+  });
+  assert.equal((await output.next()).value, "ready");
+  return async (letter) => {
+    writer.stdin.write(`${letter}\n`);
+    assert.equal((await output.next()).value, "written");
+  };
+}
+
+test(
+  "writeback exposes real mmap writes to periodic and last-save stamp checks",
+  {
+    skip: process.platform !== "linux",
+    timeout: hangLimitMs,
+  },
+  async (t) => {
+    const { root } = await fixture(t);
+    const path = join(root, "mapped.bin");
+    await writeFile(path, Buffer.alloc(4096, "A"));
+    const write = await mappedWriter(t, path);
+    const side = await attach(t, root, emptyComputer(), {
+      watchedFoldersMax: 0,
+    });
+    await side.pull();
+    const wall = Date.now() + 10_000;
+    t.mock.method(Date, "now", () => wall);
+    await side.pull(); // Certify a settled stamp, not merely a fresh-file read.
+    let reads = 0;
+    const open = files.open;
+    t.mock.method(files, "open", (file, ...args) => {
+      if (file === path) reads++;
+      return open(file, ...args);
+    });
+    await side.pull();
+    assert.equal(
+      reads,
+      0,
+      "a certified stamp skips content before the real mmap write",
+    );
+    const before = await stat(path, { bigint: true });
+    await write("B");
+    assert.equal(sameStamp(before, await stat(path, { bigint: true })), false);
+    let now = performance.now() + 60_001;
+    t.mock.method(performance, "now", () => now);
+    await side.pull();
+    assert.equal(side.fs.readFileSync(path)[0], 66);
+    const beforeLast = await stat(path, { bigint: true });
+    await write("C");
+    assert.equal(
+      sameStamp(beforeLast, await stat(path, { bigint: true })),
+      false,
+    );
+    now++;
+    await lastSave(side);
+    assert.equal(side.fs.readFileSync(path)[0], 67);
+  },
+);
+
+test(
+  "tmpfs mapped writes remain a documented limit despite a successful fence",
+  {
+    skip: process.platform !== "linux",
+    timeout: hangLimitMs,
+  },
+  async (t) => {
+    let volume;
+    try {
+      volume = await files.statfs("/dev/shm");
+    } catch (error) {
+      if (!["ENOENT", "EACCES", "EPERM"].includes(error.code)) throw error;
+      return t.skip(`tmpfs test volume unavailable: ${error.code}`);
+    }
+    if (volume?.type !== 0x01021994)
+      return t.skip("no accessible tmpfs test volume");
+    const root = await mkdtemp("/dev/shm/computerd-stamp-limit-");
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const path = join(root, "mapped.bin");
+    await writeFile(path, Buffer.alloc(4096, "A"));
+    const write = await mappedWriter(t, path);
+    const initial = await stat(path, { bigint: true });
+    await new WritebackPass().fence(path, initial.dev);
+    const before = await stat(path, { bigint: true });
+    await write("B");
+    const after = await stat(path, { bigint: true });
+    assert.equal((await readFile(path))[0], 66);
+    assert.equal(
+      sameStamp(before, after),
+      true,
+      "tmpfs does not get ext4's mapped-page re-protection; this is not a repaired case",
+    );
+  },
+);
 
 test(
   "a file whose write fails after it began gets its old bytes back",
