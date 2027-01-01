@@ -1,5 +1,11 @@
 # @fungi.computer/cordyceps
 
+## 0.6.11
+
+### Patch Changes
+
+- @fungi.computer/computer-contract@0.9.2
+
 ## 0.6.10
 
 ### Patch Changes
